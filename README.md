@@ -1,0 +1,51 @@
+# phoenix-train
+
+**Fault-tolerant FSDP2 training with near-zero-stall async checkpointing, load-time resharding, and an elastically deterministic data loader.**
+
+<!-- CI badge goes here once the GitHub repo exists. -->
+
+> **Status: work in progress (week 1 of 8).** No performance claims yet. Every number in this README
+> will be measured and linked to raw results in `results/`. The target claim is in [docs/SPEC.md](docs/SPEC.md) §0.
+
+## What works today
+
+- Llama-style decoder (RMSNorm, RoPE, SwiGLU, GQA) sharded with FSDP2 (`fully_shard` per block + root).
+- Runs on **CPU + gloo**, so the whole correctness suite runs without a GPU (locally and in CI).
+- Fixed global batch in sequences, so `grad_accum = global_batch / (W × micro_batch)` and the
+  optimization is the same at any world size W. Tested: W = 1, 2, 3 match within fp32 noise.
+- World-size-independent sample order: global step *s* reads the same sample ids for any W.
+  Every step logs `batch_hash = xxh64(sorted ids)` as the proof hook.
+- Per-step JSONL metrics: step, loss, grad_norm, lr, tokens/s, step time, MFU, `ckpt_blocking_ms`, `batch_hash`.
+
+## Quickstart (CPU)
+
+```bash
+make setup         # uv sync (CPU torch wheel)
+make check         # ruff, mypy, unit tests, distributed (gloo) tests
+make train-tiny    # 2 gloo ranks, 50 steps -> runs/tiny-w2/metrics.jsonl
+make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
+```
+
+## Roadmap
+
+| Week | Deliverable |
+|---|---|
+| 1 ✅ | Trainer (`tiny`, FSDP2 on gloo), JSONL metrics, CI skeleton |
+| 2 | Data prep + deterministic streaming loader with 2-integer resumable state |
+| 3 | Sync checkpointer: manifest, two-phase commit, RNG/loader state, **bitwise resume test** |
+| 4 | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
+| 5 | Async: pinned staging, side stream, writer process, plan cache, dedup |
+| 6 | Fault tolerance, chaos harness, goodput accounting |
+| 7 | 4× A100 benchmarks against PyTorch DCP |
+| 8 | Write-up |
+
+## Out of scope
+
+Pipeline parallelism, MoE/expert parallelism, multi-node over InfiniBand. This is not a training
+framework: the trainer is deliberately minimal and the infrastructure is the product.
+
+## Docs
+
+- [docs/SPEC.md](docs/SPEC.md): full project spec
+- [docs/notes/fsdp2-sharding.md](docs/notes/fsdp2-sharding.md): observed FSDP2 dim-0 sharding (uneven and empty shards)
+- [POSTMORTEM.md](POSTMORTEM.md): what broke during development and why

@@ -1,0 +1,123 @@
+"""Run configuration: one YAML file per model size, loaded into frozen dataclasses."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+# World sizes the elastic story must support. The global batch must split evenly for all of them.
+SUPPORTED_WORLD_SIZES = (1, 2, 3, 4)
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    vocab_size: int = 4096
+    d_model: int = 256
+    n_layers: int = 4
+    n_heads: int = 8
+    n_kv_heads: int = 4
+    ffn_hidden: int = 688
+    max_seq_len: int = 128
+    rope_theta: float = 10000.0
+    norm_eps: float = 1e-5
+
+    def __post_init__(self) -> None:
+        if self.d_model % self.n_heads:
+            raise ValueError(f"d_model={self.d_model} not divisible by n_heads={self.n_heads}")
+        if self.n_heads % self.n_kv_heads:
+            raise ValueError(
+                f"n_heads={self.n_heads} not divisible by n_kv_heads={self.n_kv_heads}"
+            )
+        if (self.d_model // self.n_heads) % 2:
+            raise ValueError("head_dim must be even for RoPE")
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    seed: int = 1234
+    seq_len: int = 128
+    global_batch_seqs: int = 24  # fixed across world sizes -> identical optimization at any W
+    micro_batch_seqs: int = 2
+    lr: float = 3e-3
+    min_lr_ratio: float = 0.1
+    warmup_steps: int = 10
+    total_steps: int = 200
+    weight_decay: float = 0.1
+    betas: tuple[float, float] = (0.9, 0.95)
+    grad_clip: float = 1.0
+    # "fp32" or "bf16" (bf16 params, fp32 reductions). tiny/CPU defaults to fp32.
+    precision: str = "fp32"
+    compile: bool = False
+    deterministic: bool = True
+    log_every: int = 1
+
+    def __post_init__(self) -> None:
+        if self.precision not in ("fp32", "bf16"):
+            raise ValueError(f"precision must be fp32 or bf16, got {self.precision!r}")
+        for w in SUPPORTED_WORLD_SIZES:
+            if self.global_batch_seqs % (w * self.micro_batch_seqs):
+                raise ValueError(
+                    f"global_batch_seqs={self.global_batch_seqs} must be divisible by "
+                    f"world_size*micro_batch_seqs for every W in {SUPPORTED_WORLD_SIZES} "
+                    f"(fails at W={w}, micro_batch={self.micro_batch_seqs})"
+                )
+
+    def grad_accum(self, world_size: int) -> int:
+        per_rank, rem = divmod(self.global_batch_seqs, world_size)
+        if rem or per_rank % self.micro_batch_seqs:
+            raise ValueError(
+                f"global batch {self.global_batch_seqs} does not split over W={world_size} "
+                f"with micro_batch={self.micro_batch_seqs}"
+            )
+        return per_rank // self.micro_batch_seqs
+
+
+@dataclass(frozen=True)
+class Config:
+    name: str = "tiny"
+    model: ModelConfig = field(default_factory=ModelConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+
+    def __post_init__(self) -> None:
+        if self.train.seq_len > self.model.max_seq_len:
+            raise ValueError(f"seq_len={self.train.seq_len} > max_seq_len={self.model.max_seq_len}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    def config_hash(self) -> str:
+        """sha256 of the canonical JSON form. Stored in checkpoint manifests (week 3)."""
+        blob = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _build(cls: type, raw: dict[str, Any] | None) -> Any:
+    raw = dict(raw or {})
+    known = {f.name for f in dataclasses.fields(cls)}
+    unknown = set(raw) - known
+    if unknown:
+        raise ValueError(f"unknown {cls.__name__} keys: {sorted(unknown)}")
+    if "betas" in raw:
+        raw["betas"] = tuple(raw["betas"])
+    return cls(**raw)
+
+
+def from_dict(raw: dict[str, Any], **train_overrides: Any) -> Config:
+    train_raw = {**(raw.get("train") or {}), **train_overrides}
+    return Config(
+        name=raw.get("name", "unnamed"),
+        model=_build(ModelConfig, raw.get("model")),
+        train=_build(TrainConfig, train_raw),
+    )
+
+
+def load_config(path: str | Path, **train_overrides: Any) -> Config:
+    with open(path) as f:
+        raw = yaml.safe_load(f)
+    return from_dict(raw, **train_overrides)

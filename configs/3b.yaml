@@ -1,0 +1,19 @@
+# GPU only (week 7). Needs ~36 GB pinned host RAM per node for checkpoint staging (SPEC §3.1).
+name: 3b
+model:
+  vocab_size: 32000
+  d_model: 3072
+  n_layers: 28
+  n_heads: 24
+  n_kv_heads: 8
+  ffn_hidden: 8192
+  max_seq_len: 2048
+train:
+  seq_len: 2048
+  global_batch_seqs: 96
+  micro_batch_seqs: 1
+  lr: 3.0e-4
+  warmup_steps: 200
+  total_steps: 5000
+  precision: bf16
+  deterministic: false

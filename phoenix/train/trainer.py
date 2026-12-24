@@ -1,0 +1,269 @@
+"""Minimal FSDP2 trainer.
+
+Launch:
+    torchrun --nproc-per-node=2 -m phoenix.train.trainer --config configs/tiny.yaml --steps 50 \
+        --out runs/tiny-w2
+
+The global batch is fixed in sequences, so grad_accum = global_batch / (W * micro_batch) and
+the optimization is the same at any world size W.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import math
+import os
+import random
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+from phoenix.data.synthetic import SyntheticDataset, batch_hash, global_batch_ids, rank_slice
+from phoenix.train.config import Config, load_config
+from phoenix.train.metrics import JsonlLogger, mfu, peak_flops_for
+from phoenix.train.model import Transformer, param_count
+
+# ----------------------------------------------------------------------------- setup helpers
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)  # also seeds CUDA on all devices
+
+
+def set_determinism(enabled: bool) -> None:
+    if enabled:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.benchmark = False
+
+
+@contextlib.contextmanager
+def nvtx(name: str) -> Iterator[None]:
+    """NVTX range on CUDA (visible in nsys); a no-op on CPU."""
+    if torch.cuda.is_available():
+        torch.cuda.nvtx.range_push(name)
+        try:
+            yield
+        finally:
+            torch.cuda.nvtx.range_pop()
+    else:
+        yield
+
+
+@dataclass
+class DistInfo:
+    rank: int
+    world_size: int
+    local_rank: int
+    device: torch.device
+    mesh: DeviceMesh
+
+
+def init_distributed(timeout_s: float = 600.0) -> DistInfo:
+    """Initialise the process group from torchrun-style env vars (single process if absent)."""
+    rank = int(os.environ.get("RANK", 0))
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29512")
+    use_cuda = torch.cuda.is_available()
+    backend = "nccl" if use_cuda else "gloo"
+    if use_cuda:
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+    else:
+        device = torch.device("cpu")
+    if not dist.is_initialized():
+        dist.init_process_group(
+            backend, rank=rank, world_size=world, timeout=timedelta(seconds=timeout_s)
+        )
+    mesh = init_device_mesh(device.type, (world,))
+    return DistInfo(rank, world, local_rank, device, mesh)
+
+
+def mp_policy(precision: str) -> MixedPrecisionPolicy:
+    if precision == "bf16":
+        return MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    return MixedPrecisionPolicy()
+
+
+def build_model(cfg: Config, info: DistInfo) -> Transformer:
+    """Seeded init on the full model, then FSDP2-shard per block and at the root.
+
+    Every rank builds the same full model from the same seed before sharding, so the sharded
+    parameters are identical to a single-process run. Fine at tiny..1b on CPU RAM; the 3b path
+    will move to meta-device init (week 7).
+    """
+    model = Transformer(cfg.model)
+    model.init_weights(cfg.train.seed)
+    model.to(info.device)
+    policy = mp_policy(cfg.train.precision)
+    for block in model.layers:
+        fully_shard(block, mesh=info.mesh, mp_policy=policy)
+    fully_shard(model, mesh=info.mesh, mp_policy=policy)
+    return model
+
+
+def cosine_lambda(cfg: Config) -> Any:
+    t = cfg.train
+
+    def fn(step: int) -> float:
+        if step < t.warmup_steps:
+            return (step + 1) / t.warmup_steps
+        progress = min(1.0, (step - t.warmup_steps) / max(1, t.total_steps - t.warmup_steps))
+        return t.min_lr_ratio + (1 - t.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress))
+
+    return fn
+
+
+def build_optimizer(
+    cfg: Config, model: torch.nn.Module
+) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
+    t = cfg.train
+    decay = [p for p in model.parameters() if p.ndim >= 2]
+    no_decay = [p for p in model.parameters() if p.ndim < 2]
+    opt = torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": t.weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
+        lr=t.lr,
+        betas=t.betas,
+        foreach=True,
+    )
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, cosine_lambda(cfg))
+    return opt, sched
+
+
+# ----------------------------------------------------------------------------- training
+
+
+@dataclass
+class StepResult:
+    loss: float
+    grad_norm: float
+    ids: np.ndarray
+
+
+class Trainer:
+    def __init__(self, cfg: Config, info: DistInfo, metrics_path: str | Path | None = None):
+        self.cfg = cfg
+        self.info = info
+        set_determinism(cfg.train.deterministic)
+        seed_everything(cfg.train.seed)
+        self.model = build_model(cfg, info)
+        self.n_params = param_count(self.model)  # DTensor numel is the global count
+        self.opt, self.sched = build_optimizer(cfg, self.model)
+        self.data = SyntheticDataset(cfg.train.seed, cfg.model.vocab_size, cfg.train.seq_len)
+        self.grad_accum = cfg.train.grad_accum(info.world_size)
+        self.step = 0
+        self.logger = JsonlLogger(metrics_path, enabled=info.rank == 0)
+        dev_name = torch.cuda.get_device_name(info.device) if info.device.type == "cuda" else None
+        self.peak = peak_flops_for(dev_name)
+        self.fwd_model: Any = torch.compile(self.model) if cfg.train.compile else self.model
+
+    def train_step(self) -> StepResult:
+        t = self.cfg.train
+        ids = global_batch_ids(t.seed, self.step, t.global_batch_seqs, self.data.num_samples)
+        mine = rank_slice(ids, self.info.rank, self.info.world_size)
+        loss_sum = torch.zeros((), device=self.info.device, dtype=torch.float32)
+        mb = t.micro_batch_seqs
+        for i in range(self.grad_accum):
+            x, y = self.data.tokens(mine[i * mb : (i + 1) * mb])
+            x, y = x.to(self.info.device), y.to(self.info.device)
+            # FSDP2 reduce-scatters on every backward; set_requires_gradient_sync could skip it
+            # on non-final micro-batches but we keep sync on for bitwise simplicity.
+            with nvtx("fwd"):
+                logits = self.fwd_model(x)
+                loss = F.cross_entropy(logits.float().flatten(0, 1), y.flatten())
+            with nvtx("bwd"):
+                (loss / self.grad_accum).backward()
+            loss_sum += loss.detach()
+        with nvtx("opt"):
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), t.grad_clip)
+            if hasattr(grad_norm, "full_tensor"):
+                grad_norm = grad_norm.full_tensor()
+            self.opt.step()
+            self.opt.zero_grad(set_to_none=True)
+            self.sched.step()
+        # Every rank sees the same number of sequences, so the mean of rank means is the
+        # global-batch mean. SUM then divide: gloo has no ReduceOp.AVG.
+        loss_mean = loss_sum / self.grad_accum
+        dist.all_reduce(loss_mean, op=dist.ReduceOp.SUM)
+        loss_mean /= self.info.world_size
+        self.step += 1
+        return StepResult(float(loss_mean), float(grad_norm), ids)
+
+    def fit(self, steps: int) -> list[float]:
+        losses = []
+        tokens_per_step = self.cfg.train.global_batch_seqs * self.cfg.train.seq_len
+        for _ in range(steps):
+            lr = self.sched.get_last_lr()[0]
+            t0 = time.perf_counter()
+            res = self.train_step()
+            if self.info.device.type == "cuda":
+                torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            tps = tokens_per_step / dt
+            losses.append(res.loss)
+            if self.step % self.cfg.train.log_every == 0:
+                self.logger.log(
+                    {
+                        "step": self.step,
+                        "loss": res.loss,
+                        "grad_norm": res.grad_norm,
+                        "lr": lr,
+                        "tokens_per_s": tps,
+                        "step_time_ms": dt * 1e3,
+                        "mfu": mfu(self.n_params, tps, self.info.world_size, self.peak),
+                        "ckpt_blocking_ms": None,
+                        "batch_hash": batch_hash(res.ids),
+                    }
+                )
+            if self.info.rank == 0 and self.step % 10 == 0:
+                print(f"step {self.step:5d} loss {res.loss:.4f} tok/s {tps:,.0f}", flush=True)
+        return losses
+
+    def close(self) -> None:
+        self.logger.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description="phoenix-train FSDP2 trainer")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--steps", type=int, default=None, help="default: train.total_steps")
+    ap.add_argument("--out", default="runs/latest")
+    ap.add_argument("--timeout-s", type=float, default=600.0)
+    args = ap.parse_args(argv)
+
+    cfg = load_config(args.config)
+    info = init_distributed(args.timeout_s)
+    out = Path(args.out)
+    trainer = Trainer(cfg, info, metrics_path=out / "metrics.jsonl")
+    if info.rank == 0:
+        print(
+            f"[phoenix] config={cfg.name} hash={cfg.config_hash()[:12]} W={info.world_size} "
+            f"params={trainer.n_params / 1e6:.2f}M grad_accum={trainer.grad_accum} "
+            f"device={info.device}",
+            flush=True,
+        )
+    trainer.fit(args.steps or cfg.train.total_steps)
+    trainer.close()
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

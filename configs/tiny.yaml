@@ -1,0 +1,20 @@
+# ~10M params. Used by CI (CPU, gloo, 2-4 processes) and all correctness tests.
+name: tiny
+model:
+  vocab_size: 8192
+  d_model: 256
+  n_layers: 8
+  n_heads: 8
+  n_kv_heads: 4
+  ffn_hidden: 688
+  max_seq_len: 128
+train:
+  seed: 1234
+  seq_len: 128
+  global_batch_seqs: 24   # divisible by W*micro_batch for W in {1,2,3,4}
+  micro_batch_seqs: 2
+  lr: 3.0e-3
+  warmup_steps: 10
+  total_steps: 200
+  precision: fp32         # bf16 works on CPU (see docs/notes) but fp32 keeps tests exact
+  deterministic: true

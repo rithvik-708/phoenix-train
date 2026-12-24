@@ -1,0 +1,19 @@
+# GPU only (week 7). Not run on the laptop.
+name: 1b
+model:
+  vocab_size: 32000
+  d_model: 2048
+  n_layers: 22
+  n_heads: 32
+  n_kv_heads: 4
+  ffn_hidden: 5632
+  max_seq_len: 2048
+train:
+  seq_len: 2048
+  global_batch_seqs: 96
+  micro_batch_seqs: 2
+  lr: 3.0e-4
+  warmup_steps: 200
+  total_steps: 5000
+  precision: bf16
+  deterministic: false
