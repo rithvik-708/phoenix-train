@@ -22,4 +22,6 @@ Source: `scripts/spike_fsdp2_cpu.py`, torch 2.16.0+cpu, Python 3.12.16, gloo, 20
 Consequences for week 4 (resharding):
 - The saved-chunk rectangle for rank r is `offset = min(r·ceil(n/W), n)`, `rows = max(0, min(n, (r+1)·ceil(n/W)) - offset)`.
 - Empty chunks (rows = 0) must be legal in the manifest and the reader. Don't skip ranks just because they hold nothing.
+- Offsets verified, not only row counts: `tests/test_fsdp_cpu.py` asserts `to_local()` equals
+  `full_tensor()[off:off+rows]` for every parameter at W = 1..4.
 - `to_local()` returns the unpadded local tensor; padding is internal to FSDP2 and doesn't appear in what we save.

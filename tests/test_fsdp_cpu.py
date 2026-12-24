@@ -25,6 +25,13 @@ def _train_worker(rank, world, out_dir):
         exp_avg = tr.opt.state[p]["exp_avg"].to_local()
         assert exp_avg.shape == p.to_local().shape, name
     full = {n: p.full_tensor() for n, p in tr.model.named_parameters()}
+    # Offsets, not just row counts: rank r holds rows [r*ceil(n/W), ...) of the full tensor.
+    for name, p in tr.model.named_parameters():
+        n = p.shape[0]
+        chunk = math.ceil(n / world)
+        off = min(n, rank * chunk)
+        rows = p.to_local().shape[0]
+        assert torch.equal(p.to_local(), full[name][off : off + rows]), (name, rank)
     with open(f"{out_dir}/shards_rank{rank}.json", "w") as f:
         json.dump(shards, f)
     if rank == 0:
@@ -36,7 +43,7 @@ def _train_worker(rank, world, out_dir):
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory):
     out = {}
-    for w in (1, 2, 3):
+    for w in (1, 2, 3, 4):
         d = tmp_path_factory.mktemp(f"w{w}")
         run_distributed(_train_worker, w, str(d))
         out[w] = d
@@ -45,7 +52,7 @@ def runs(tmp_path_factory):
 
 def test_same_optimization_at_any_world_size(runs):
     ref = torch.load(runs[1] / "result.pt")
-    for w in (2, 3):
+    for w in (2, 3, 4):
         got = torch.load(runs[w] / "result.pt")
         # Reduction order changes with W, so not bitwise; fp32 agreement is tight.
         torch.testing.assert_close(got["losses"], ref["losses"], rtol=1e-5, atol=1e-5)
@@ -61,8 +68,8 @@ def test_same_optimization_at_any_world_size(runs):
             assert diff.max().item() < STEPS * lr, (w, name, diff.max().item())
 
 
-def test_shards_follow_torch_chunk_on_dim0(runs):
-    w = 3
+@pytest.mark.parametrize("w", [3, 4])
+def test_shards_follow_torch_chunk_on_dim0(runs, w):
     seen_uneven = False
     for rank in range(w):
         shards = json.loads((runs[w] / f"shards_rank{rank}.json").read_text())
@@ -73,7 +80,7 @@ def test_shards_follow_torch_chunk_on_dim0(runs):
             assert local[0] == expect_rows, (name, rank, glob, local)
             assert local[1:] == glob[1:], name
             seen_uneven |= n % w != 0
-    assert seen_uneven, "test model should contain at least one dim0 not divisible by 3"
+    assert seen_uneven, f"test model should contain at least one dim0 not divisible by {w}"
 
 
 def test_metrics_jsonl_has_every_field(runs):

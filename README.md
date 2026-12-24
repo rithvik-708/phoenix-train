@@ -12,7 +12,8 @@
 - Llama-style decoder (RMSNorm, RoPE, SwiGLU, GQA) sharded with FSDP2 (`fully_shard` per block + root).
 - Runs on **CPU + gloo**, so the whole correctness suite runs without a GPU (locally and in CI).
 - Fixed global batch in sequences, so `grad_accum = global_batch / (W × micro_batch)` and the
-  optimization is the same at any world size W. Tested: W = 1, 2, 3 match within fp32 noise.
+  optimization is the same at any world size W. Tested at W = 1, 2, 3, 4: losses agree to 1e-5;
+  parameters agree to fp32 noise on ≥ 99.99% of elements (why not 100%: [POSTMORTEM.md](POSTMORTEM.md)).
 - World-size-independent sample order: global step *s* reads the same sample ids for any W.
   Every step logs `batch_hash = xxh64(sorted ids)` as the proof hook.
 - Per-step JSONL metrics: step, loss, grad_norm, lr, tokens/s, step time, MFU, `ckpt_blocking_ms`, `batch_hash`.
@@ -30,7 +31,7 @@ make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 
 | Week | Deliverable |
 |---|---|
-| 1 ✅ | Trainer (`tiny`, FSDP2 on gloo), JSONL metrics, CI skeleton |
+| 1 ✅ (local; CI not yet run) | Trainer (`tiny`, FSDP2 on gloo), JSONL metrics, CI skeleton |
 | 2 | Data prep + deterministic streaming loader with 2-integer resumable state |
 | 3 | Sync checkpointer: manifest, two-phase commit, RNG/loader state, **bitwise resume test** |
 | 4 | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |

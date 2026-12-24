@@ -19,7 +19,7 @@ SMALL_MODEL = {
     "n_layers": 2,
     "n_heads": 4,
     "n_kv_heads": 2,
-    "ffn_hidden": 352,
+    "ffn_hidden": 350,  # 350 % 3 == 350 % 4 == 2: uneven last shard
     "max_seq_len": 64,
 }
 

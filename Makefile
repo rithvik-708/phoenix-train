@@ -33,6 +33,7 @@ typecheck:
 check: lint typecheck test
 
 train-tiny:
+	rm -rf runs/$(RUN_ID)  # metrics.jsonl appends; start clean
 	uv run torchrun --standalone --nproc-per-node=$(NPROC) -m phoenix.train.trainer \
 		--config configs/tiny.yaml --steps $(STEPS) --out runs/$(RUN_ID)
 
