@@ -1,6 +1,7 @@
 # phoenix-train design
 
 Sections fill in as each week lands. Week 2: the data path. Week 3: the synchronous checkpointer.
+Week 4: load-time resharding.
 
 ## 1. Data: deterministic streaming loader
 
@@ -61,8 +62,8 @@ seq_len, dataset_id}`, and a mismatch on any of those is rejected. Resume sets t
 and reads from there: no replay and no re-reading. Because the state doesn't mention W, a
 checkpoint taken at W=2 resumes at W=3 (tested).
 
-`batch_hash = xxh64(sorted global sample ids)` is logged every step. Week 4's elastic test
-compares these sequences across a W change.
+`batch_hash = xxh64(sorted global sample ids)` is logged every step. The elastic test (§3.4)
+compares these sequences across a W change: 100% match.
 
 ### 1.4 Shard cache (`phoenix/data/cache.py`)
 
@@ -191,8 +192,9 @@ rank 0:    LATEST (same), then retention                        -- barrier
   failed"). Any exception while reading becomes a fallback reason, never an escape that would
   leave the other ranks waiting in the all-reduce. If none is usable, the model and optimizer
   are untouched.
-- **Mismatches are errors, not fallbacks.** A different world size (until week 4) or config hash
-  raises: falling back would silently resume older state. `ckpt.every`/`ckpt.keep` and
+- **Mismatches are errors, not fallbacks.** A different config hash, or a model whose tensor names,
+  global shapes or dtypes differ from the checkpoint, raises: falling back would silently resume
+  older state. A different world size is not a mismatch: it reshards (§3). `ckpt.every`/`ckpt.keep` and
   `data.path` are excluded from the config hash, like the cache settings, so a run can move its
   dataset (the loader state's `dataset_id` still refuses different data).
 - **Retention** runs after the commit and never deletes the checkpoint just committed. It keeps
@@ -244,4 +246,86 @@ A synchronous save blocks for 340–440 ms (`ckpt_blocking_ms`); load including 
 - **One writer per checkpoint root.** Nothing stops two jobs that share a root from interleaving
   saves (see POSTMORTEM 2026-12-25). Week 6's launcher will take a lock.
 - Load reads this rank's whole state into memory before applying it (2× host memory for that
-  rank's shard). Not yet measured at GPU sizes; week 4's ranged reads are the place to fix it.
+  rank's shard). Not yet measured at GPU sizes.
+- Resharding reads whole overlapping chunks, not only the overlapping rows: up to W′× the
+  checkpoint in total when loading a W = 1 checkpoint (§3.3).
+
+## 3. Load-time resharding (week 4)
+
+Code: `phoenix/ckpt/reshard.py` (planner), `Checkpointer._targets` / `_read_rank` (reader).
+Every load goes through the same path: a same-W load is the special case where each target is
+exactly one saved chunk, so the week-3 bitwise test exercises the resharding reader too.
+
+### 3.1 The math
+
+FSDP2 shards dim 0 with `torch.chunk` semantics: at world size W, rank r holds rows
+`[min(r·⌈n/W⌉, n), min((r+1)·⌈n/W⌉, n))`. That's checked against `torch.chunk` for n ≤ 29 and
+W ≤ 5, including empty trailing shards. A saved tensor is a set of chunks that must tile dim 0
+exactly once. `sorted_chunks` checks for no gaps, no overlaps, row bytes × rows = `nbytes`, and
+full trailing dims, so a malformed chunk table is a fallback reason, never a wrong tensor. (A
+manifest missing a tensor's `global_shape` or `dtype` raises instead, on every rank together.)
+
+A target at the new W is a row range. Planning is interval intersection: for each saved chunk
+`[c0, c1)` and target `[s, s+rows)`, copy rows `[max(s, c0), min(s+rows, c1))`. Rows are
+contiguous bytes in row-major order, so each op is one byte range. Targets come from the live
+tensors (the same `rectangle()` the saver uses), so the reader never re-derives FSDP2's layout.
+Optimizer tensors with their parameter's global shape (`exp_avg`, `exp_avg_sq`) take the
+parameter's target; anything else (AdamW's 0-dim `step`) loads whole on every rank.
+
+### 3.2 What else changes with W
+
+- **RNG:** per-rank streams don't map onto a different set of ranks. At W′ = W they're restored
+  exactly; at W′ ≠ W each rank reseeds from `sha256(seed, step, rank)` (tested: deterministic and
+  different per rank), and rank 0 logs it. Training
+  here draws no random numbers, so this doesn't affect results; it would matter for dropout.
+- **Data:** nothing. The loader state is two integers that don't mention W (§1.3).
+- **grad_accum** = global batch / (W′ × micro-batch); the global batch and so the optimization are
+  unchanged (§3.1 of SPEC).
+- Every check that could fail on only one rank (missing RNG entry for a new rank, shape
+  mismatches) happens before the ranks agree to load, so one rank can't strand the others.
+
+### 3.3 Integrity vs. ranged reads (a deliberate deviation from SPEC §3.2)
+
+SPEC says to read only the overlapping byte ranges. A chunk's checksum covers the whole chunk, so
+a partial read can't be verified. I chose to **read each overlapping chunk whole, verify it, then
+slice**, and not to load unverified bytes. The cost is read amplification: total bytes read
+over all ranks ÷ the checkpoint size. Measured on the `tiny` checkpoint (114 MiB, page-cached),
+all 16 pairs:
+
+| Saved W ↓ / load W′ → | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| **1** | 1.00× | 2.00× | 3.00× | **4.00×** |
+| **2** | 1.00× | 1.00× | 2.00× | 2.00× |
+| **3** | 1.00× | 1.33× | 1.00× | 2.00× |
+| **4** | 1.00× | 1.00× | 1.50× | 1.00× |
+
+It's 1× exactly when every saved chunk falls inside one target (W′ divides W). Otherwise a chunk
+is read by every rank it overlaps. The worst case is a W = 1 checkpoint: one chunk per tensor, so
+every one of W′ ranks reads the whole state (W′×). Per rank, the most any rank reads is one
+saved shard per tensor more than it needs: 114 MiB (the full state) for 1 → W′ and for the middle
+rank of 2 → 3.
+
+If E3 (restart overhead) shows read time matters on GPU, the fix is per-block checksums inside
+each chunk (e.g. one per 4 MiB): an additive manifest field a reader uses when present, which
+brings every pair close to 1×. Not done now: it changes the format for a cost not yet measured
+where it matters.
+
+### 3.4 Tests
+
+- **Planner property test** (`tests/test_reshard_plan.py`, 200 random cases): for random n
+  (including 1, 2, n < W, n % W ≠ 0) and W, W′ ∈ [1, 8], the ops fill every target row exactly once
+  with the right global row, and the targets together cover [0, n). Bad tilings are rejected.
+- **Round trip, all 16 (W, W′) ∈ {1,2,3,4}²** (`tests/test_reshard_roundtrip.py`, SPEC §4.2): a
+  3-layer FSDP2 model with dim 0 of 10, 2 (zero-row shards at W ≥ 3) and 350 (uneven), trained 3
+  AdamW steps, saved at W, loaded at W′ into a differently initialised model with empty optimizer
+  state. Every parameter and every optimizer tensor's `full_tensor()` is `torch.equal` to the
+  original. At W′ = W, bytes read == bytes needed.
+- **Discriminates:** an injected off-by-one in the source row makes 3 of the 4 load sizes fail
+  (W′ = 1 never starts a target mid-chunk, so it can't see this bug) and 94 of 206 planner cases.
+- **Elastic resume** (`tests/test_elastic_resume.py`, SPEC §4.3) through the Trainer: 4 → 2 and
+  2 → 3, checkpoint at step 4, kill at 6, resume at the other W to step 10. `batch_hash` matches
+  the uninterrupted run on every step. Max |Δloss|: 9.5e-7 (4 → 2) and 4.8e-7 (2 → 3), on losses of
+  about 7, so 1–2 fp32 ulps; the test allows 2e-5. Not bitwise, because the reduce-scatter's
+  summation order changes with W (the same reason as week 1's W-equivalence test).
+- `make elastic-demo`: the real CLI, 4 ranks, SIGKILL after step 25, resume on 2 ranks from
+  step 20. batch_hash 30/30, max |Δloss| 4.8e-7.

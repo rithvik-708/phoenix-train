@@ -194,16 +194,17 @@ def test_retention_keeps_last_k_and_cleans_old_partials(tmp_path):
     ]
 
 
-def test_mismatched_config_or_world_size_is_an_error_not_a_fallback(tmp_path):
+def test_mismatched_config_or_model_is_an_error_not_a_fallback(tmp_path):
     model, opt, sched = _trained(1)
     Checkpointer(tmp_path).save(1, model, opt, sched, config_hash="aaa")
     with pytest.raises(ValueError, match="config hash"):
         Checkpointer(tmp_path).load(model, opt, sched, config_hash="bbb")
-    m = json.loads((tmp_path / "step_00000001" / "manifest.json").read_text())
-    m["world_size"] = 2
-    (tmp_path / "step_00000001" / "manifest.json").write_text(json.dumps(m))
-    with pytest.raises(ValueError, match="world size 2"):
-        Checkpointer(tmp_path).load(model, opt, sched)
+    wider = torch.nn.Sequential(torch.nn.Linear(8, 32), torch.nn.GELU(), torch.nn.Linear(32, 3))
+    with pytest.raises(ValueError, match="global shape"):
+        Checkpointer(tmp_path).load(wider, torch.optim.AdamW(wider.parameters()))
+    other = torch.nn.Sequential(torch.nn.Linear(8, 3))
+    with pytest.raises(ValueError, match="mismatch"):
+        Checkpointer(tmp_path).load(other, torch.optim.AdamW(other.parameters()))
 
 
 def test_load_exact_step(tmp_path):
@@ -317,3 +318,15 @@ def test_crash_at_each_point_lands_on_latest_committed(tmp_path, point):
     Checkpointer(tmp_path, log=lambda m: None).save(3, model, opt, sched)
     assert Checkpointer(tmp_path).load(model, opt, sched).step == 3
     assert not list(tmp_path.glob("*/*.tmp"))
+
+
+def test_reseed_is_deterministic_and_differs_per_rank():
+    from phoenix.ckpt.state import reseed_rng
+
+    def draws(seed, step, rank):
+        reseed_rng(seed, step, rank)
+        return (random.random(), float(np.random.rand()), float(torch.rand(())))
+
+    assert draws(1, 10, 0) == draws(1, 10, 0)
+    assert draws(1, 10, 0) != draws(1, 10, 1)
+    assert draws(1, 10, 0) != draws(1, 11, 0)

@@ -350,7 +350,8 @@ def main(argv: list[str] | None = None) -> None:
         res = trainer.resume(None if args.resume == "auto" else int(args.resume))
         if res is not None and info.rank == 0:
             print(
-                f"[phoenix] resumed from {res.path} (step {res.step}) in {res.load_ms:.0f} ms"
+                f"[phoenix] resumed from {res.path} (step {res.step}, saved at "
+                f"W={res.saved_world_size}, now W={info.world_size}) in {res.load_ms:.0f} ms"
                 + (f"; skipped {res.skipped}" if res.skipped else ""),
                 flush=True,
             )
