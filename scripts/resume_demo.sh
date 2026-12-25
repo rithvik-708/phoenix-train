@@ -29,7 +29,11 @@ r, n = sys.argv[1], int(sys.argv[2])
 def last(p):  # a resumed run re-logs the steps after the checkpoint; the last record wins
     d = {}
     for line in open(p):
-        rec = json.loads(line); d[rec["step"]] = rec
+        try:
+            rec = json.loads(line)
+        except ValueError:  # a SIGKILL can tear the last line
+            continue
+        d[rec["step"]] = rec
     return d
 a, b = last(f"{r}/straight/metrics.jsonl"), last(f"{r}/killed/metrics.jsonl")
 same = sum(a[s]["loss"] == b[s]["loss"] and a[s]["batch_hash"] == b[s]["batch_hash"]

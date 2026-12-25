@@ -2,16 +2,32 @@
 
 Real problems hit during development, newest first.
 
+## 2026-12-25: retention could delete the checkpoint it had just committed
+
+**Found by** review, before it ran in anger. `_retain` ranked committed checkpoints by step number
+and assumed the highest was the one just written. A run that resumed from an older step, or
+started with `--resume none` in a used root, would save step 10 into a root holding steps 100,
+200 and 300. With keep = 3 it kept 300/200/100 and **deleted step 10**, then pointed `LATEST` at
+the deleted directory. The next auto-resume would have jumped to step 300 from the abandoned run.
+
+**Fix.** Retention is relative to the step just committed: never delete it, keep K−1 committed
+checkpoints older than it, remove newer step dirs as an abandoned timeline (logged). Re-saving a
+committed step now moves the old one aside and deletes it only after the new manifest commits,
+which is what SPEC §3.2 asks for. Same pass: any exception while reading a checkpoint is now a
+fallback reason (previously only `CheckpointError`), so one rank's `KeyError` can't leave the
+others blocked in the all-reduce. All three tests fail on the earlier commit.
+
 ## 2026-12-25: the first kill-and-resume demo didn't kill anything
 
 **Symptom.** The first end-to-end CLI demo (SIGKILL a 2-rank run at step 25, resume) reported
 30/30 steps bitwise equal, but `metrics.jsonl` had 40 lines, not the expected 25 + 10.
 
-**Cause.** The run was launched as `setsid torchrun ... &`, and the kill was `kill -9 -- -$!`.
-`setsid` forks when its caller leads a process group, so `$!` was the short-lived parent: the
-kill hit no process (`No such process`, which I missed in the output). The "killed" run finished
-to step 30 while the "resumed" run wrote into the same checkpoint root at the same time. The
-result looked like success and proved nothing.
+**Cause.** The run was launched as `setsid uv run torchrun ... &`, and the kill was
+`kill -9 -- -$!`. It printed `No such process`, which I missed. The kill reached nothing, the
+"killed" run finished to step 30, and meanwhile the "resumed" run wrote into the same checkpoint
+root. The result looked like success and proved nothing. **Why** the process group didn't exist is
+not established: a later reproduction of `setsid uv run python ... &` in the same shell gave
+`$!` = the process-group id, and the group kill worked.
 
 **Fix.** Kill by command line (`pkill -9 -f -- "--out <run dir>"`), then check that no process
 matches before resuming, and fail if one does. That's now `scripts/resume_demo.sh` (`make resume-demo`).

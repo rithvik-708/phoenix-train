@@ -34,6 +34,7 @@ ALIGN = 4096
 MANIFEST = "manifest.json"
 LATEST = "LATEST"
 STEP_PREFIX = "step_"
+REPLACED_PREFIX = ".replaced-"  # a committed dir being re-saved, deleted after the new commit
 
 _DTYPES = {
     str(d).removeprefix("torch."): d

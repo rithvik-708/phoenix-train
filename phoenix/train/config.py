@@ -99,10 +99,12 @@ class CkptConfig:
             raise ValueError(f"ckpt.every must be >= 0 and ckpt.keep >= 1, got {self}")
 
 
-# Fields that change how data is fetched or how often state is saved, never what is computed:
-# not part of config_hash, so a resumed run may move its cache or change its checkpoint cadence.
+# Fields that change where data lives, how it is fetched or how often state is saved, never what
+# is computed: not part of config_hash, so a resumed run may move its dataset or cache or change
+# its checkpoint cadence. Which dataset is checked separately: the loader state carries its
+# dataset_id (content hash) and refuses a different one.
 _HASH_EXCLUDE = {
-    "data": {"cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"},
+    "data": {"path", "cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"},
     "ckpt": {"every", "keep"},
 }
 

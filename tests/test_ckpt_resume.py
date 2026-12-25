@@ -8,6 +8,7 @@ bitwise identical.
 
 import json
 import os
+from pathlib import Path
 
 import pytest
 import torch
@@ -124,3 +125,34 @@ def test_zero_row_and_uneven_shards_round_trip(tmp_path):
     assert [c["local_shape"][0] for c in m["tensors"]["model/0.weight"]["chunks"]] == [4, 4, 2]
     (step,) = m["tensors"]["optim/0.weight/step"]["chunks"]  # replicated: written once
     assert step["rank"] == 0
+
+
+# ----------------------------------------------------------------------------- multi-rank fallback
+
+
+def _fallback(rank, world, out_dir, data_path):
+    info = init_distributed(timeout_s=120)
+    tr = Trainer(_cfg(data_path), info, ckpt_dir=f"{out_dir}/ckpt")
+    tr.fit(2 * K)  # commits step K and step 2K
+    dist.barrier()
+    if rank == 0:  # damage only rank 1's file of the newest checkpoint
+        f = Path(f"{out_dir}/ckpt/step_{2 * K:08d}/rank1.bin")
+        raw = bytearray(f.read_bytes())
+        raw[100] ^= 0xFF
+        f.write_bytes(bytes(raw))
+    dist.barrier()
+    tr2 = Trainer(_cfg(data_path), info, ckpt_dir=f"{out_dir}/ckpt")
+    res = tr2.resume()
+    assert res is not None and res.step == K and tr2.step == K, (rank, res)
+    why = res.skipped[0]
+    if rank == 0:
+        assert "another rank failed" in why, why
+    else:
+        assert "checksum mismatch" in why, why
+    tr.close()
+    tr2.close()
+    dist.destroy_process_group()
+
+
+def test_one_rank_corrupt_all_ranks_fall_back_together(tmp_path, small_dataset):
+    run_distributed(_fallback, 2, str(tmp_path), str(small_dataset))

@@ -238,6 +238,50 @@ def test_bf16_and_int_tensors_round_trip(tmp_path):
     assert torch.equal(m.count, m2.count)
 
 
+def test_saving_an_older_step_never_deletes_it_and_drops_the_newer_timeline(tmp_path):
+    _save_steps(tmp_path, [100, 200, 300], keep=3)
+    logs = []
+    model, opt, sched = _toy()
+    Checkpointer(tmp_path, keep=3, log=logs.append).save(10, model, opt, sched)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["LATEST", "step_00000010"]
+    assert (tmp_path / "LATEST").read_text().strip() == "step_00000010"
+    assert sum("newer than step_00000010" in m for m in logs) == 3
+    assert Checkpointer(tmp_path).load(model, opt, sched).step == 10
+
+
+def test_resaving_a_committed_step_keeps_it_until_the_new_one_commits(tmp_path):
+    _save_steps(tmp_path, [1, 2])
+    seen = []
+
+    def fault(point):
+        if point == "before_manifest":  # old step 2 moved aside, new one not committed yet
+            seen.append(sorted(p.name for p in tmp_path.iterdir()))
+
+    model, opt, sched = _trained(5, seed=4)
+    Checkpointer(tmp_path, fault=fault, log=lambda m: None).save(2, model, opt, sched)
+    assert ".replaced-step_00000002" in seen[0]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "LATEST",
+        "step_00000001",
+        "step_00000002",
+    ]
+    m2, o2, s2 = _toy()
+    Checkpointer(tmp_path).load(m2, o2, s2)
+    for n, p in model.named_parameters():  # the new step 2, not the old one
+        assert torch.equal(p, dict(m2.named_parameters())[n])
+
+
+def test_malformed_manifest_entry_is_a_fallback_not_a_crash(tmp_path):
+    _save_steps(tmp_path, [1, 2])
+    mp_ = tmp_path / "step_00000002" / "manifest.json"
+    m = json.loads(mp_.read_text())
+    del m["tensors"]["model/0.weight"]["chunks"][0]["checksum"]
+    mp_.write_text(json.dumps(m))
+    model, opt, sched = _toy()
+    res = Checkpointer(tmp_path, log=lambda m: None).load(model, opt, sched)
+    assert res.step == 1 and "KeyError" in res.skipped[0]
+
+
 # ----------------------------------------------------------------------------- crash points
 
 

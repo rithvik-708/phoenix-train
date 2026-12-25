@@ -188,13 +188,21 @@ class Checkpointer:
         return _Snapshot(step, entries, host)
 
     def _prepare_dir(self, step_dir: Path) -> None:
-        """A directory left at this step (a crashed save, or a checkpoint a resumed run is
-        replacing) is removed before anyone writes into it."""
+        """Clear a directory left at this step before anyone writes into it. An incomplete one
+        (a crashed save) is deleted. A committed one (a run resumed from an older step, or past
+        a corrupt checkpoint) is moved aside under a non-step name, so loaders stop seeing it,
+        and deleted only after the replacement commits."""
         if self.rank == 0:
             if step_dir.exists():
-                why = "committed" if (step_dir / fmt.MANIFEST).exists() else "incomplete"
-                self._log(f"replacing existing {why} {step_dir.name}")
-                shutil.rmtree(step_dir)
+                if (step_dir / fmt.MANIFEST).exists():
+                    aside = self.root / f"{fmt.REPLACED_PREFIX}{step_dir.name}"
+                    if aside.exists():
+                        shutil.rmtree(aside)
+                    self._log(f"replacing committed {step_dir.name} (moved aside until commit)")
+                    os.replace(step_dir, aside)
+                else:
+                    self._log(f"removing incomplete {step_dir.name}")
+                    shutil.rmtree(step_dir)
             self.root.mkdir(parents=True, exist_ok=True)
             step_dir.mkdir()
             fsync_dir(self.root)
@@ -266,7 +274,7 @@ class Checkpointer:
             self._point("after_manifest")
             atomic_write_bytes(self.root / fmt.LATEST, (step_dir.name + "\n").encode())
             self._point("after_latest")
-            self._retain()
+            self._retain(state["step"])
         self._barrier()  # save() returns on every rank only once the checkpoint is committed
 
     def _build_manifest(
@@ -307,18 +315,30 @@ class Checkpointer:
             "state": state,
         }
 
-    def _retain(self) -> None:
-        """Keep the newest `keep` committed checkpoints. Runs only after a commit, so the newest
-        one is never at risk. Incomplete directories older than it are crash leftovers."""
-        committed = fmt.committed_steps(self.root)
-        newest = committed[0]
-        for s in committed[self.keep :]:
-            shutil.rmtree(self.root / fmt.step_dir_name(s), ignore_errors=True)
-        for d in self.root.iterdir():
-            ds = fmt.parse_step(d.name)
-            if ds is not None and ds < newest and ds not in committed and d.is_dir():
-                self._log(f"removing incomplete {d.name}")
+    def _retain(self, just: int) -> None:
+        """Runs after `just` committed; never deletes it. Keeps `just` and the newest keep-1
+        committed checkpoints older than it. Removes, with a log line:
+          - step dirs newer than `just`: an abandoned timeline (resume from an older step, or
+            --resume none into a used root); left alone, a later auto-resume would pick them;
+          - incomplete step dirs (crash leftovers) and committed dirs moved aside by a re-save.
+        """
+        older_kept = 0
+        for d in sorted(self.root.iterdir(), key=lambda p: fmt.parse_step(p.name) or -1)[::-1]:
+            s = fmt.parse_step(d.name)
+            if d.name.startswith(fmt.REPLACED_PREFIX):
                 shutil.rmtree(d, ignore_errors=True)
+                continue
+            if s is None or s == just or not d.is_dir():
+                continue
+            committed = (d / fmt.MANIFEST).exists()
+            if s > just:
+                self._log(f"removing {d.name}: newer than {fmt.step_dir_name(just)} just saved")
+            elif not committed:
+                self._log(f"removing incomplete {d.name}")
+            elif older_kept < self.keep - 1:
+                older_kept += 1
+                continue
+            shutil.rmtree(d, ignore_errors=True)
         fsync_dir(self.root)
 
     # ------------------------------------------------------------------ load
@@ -353,12 +373,20 @@ class Checkpointer:
             manifest: dict[str, Any] | None = None
             tensors: dict[str, torch.Tensor] = {}
             reason = ""
+            # Any failure to read becomes a fallback reason on this rank, never an exception
+            # that would leave the other ranks waiting in the all_reduce below. Only the
+            # compatibility check raises: it depends on the manifest alone, so every rank
+            # raises together.
             try:
                 manifest = fmt.read_manifest(step_dir)
+            except Exception as e:
+                reason = f"{type(e).__name__}: {e}"
+            if manifest is not None:
                 self._check_compatible(manifest, config_hash)
-                tensors = self._read_rank(step_dir, manifest)
-            except fmt.CheckpointError as e:
-                reason = str(e)
+                try:
+                    tensors = self._read_rank(step_dir, manifest)
+                except Exception as e:
+                    reason = f"{type(e).__name__}: {e}"
             if not self._all_ok(not reason):
                 why = reason or "another rank failed to read it"
                 self._log(f"skipping {step_dir.name}: {why}")

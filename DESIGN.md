@@ -186,15 +186,23 @@ rank 0:    LATEST (same), then retention                        -- barrier
   one save behind; the scan still finds the committed checkpoint.
 - **Load verifies before it touches anything.** Every rank reads and checksums all of its chunks
   into memory, then one `all_reduce(MIN)` decides. If any rank failed, all ranks skip to the
-  previous checkpoint together, and the reason is logged and returned. If none is usable, the
-  model and optimizer are untouched.
+  previous checkpoint together, and the reason is logged and returned (tested at W=2 with only
+  `rank1.bin` corrupted: both ranks land on the previous step; rank 0 reports "another rank
+  failed"). Any exception while reading becomes a fallback reason, never an escape that would
+  leave the other ranks waiting in the all-reduce. If none is usable, the model and optimizer
+  are untouched.
 - **Mismatches are errors, not fallbacks.** A different world size (until week 4) or config hash
-  raises: falling back would silently resume older state. `ckpt.every`/`ckpt.keep` are excluded from
-  the config hash, like the cache settings.
-- **Retention** runs after the commit, so it can never delete the newest checkpoint: keep the last
-  K committed, and remove incomplete step dirs older than the newest committed one.
-- **Re-saving a step that exists** (a resumed run reaching a step whose directory a crash left
-  behind, or a fallback past a corrupt one) removes the old directory first, with a log line.
+  raises: falling back would silently resume older state. `ckpt.every`/`ckpt.keep` and
+  `data.path` are excluded from the config hash, like the cache settings, so a run can move its
+  dataset (the loader state's `dataset_id` still refuses different data).
+- **Retention** runs after the commit and never deletes the checkpoint just committed. It keeps
+  that one plus the K−1 newest committed checkpoints *older* than it. Step dirs *newer* than it
+  are an abandoned timeline (a resume from an older step, or `--resume none` into a used root):
+  they're removed with a log line, since a later auto-resume would otherwise jump to them.
+  Incomplete dirs are crash leftovers and are removed. (The first version ranked by step number
+  alone and would delete the checkpoint it had just written; see POSTMORTEM.)
+- **Re-saving a step that exists.** An incomplete dir is deleted. A committed one is renamed to
+  `.replaced-step_…` (loaders stop seeing it) and deleted only after the new manifest commits.
 
 Week 5 replaces snapshot with pinned buffers on a side stream and moves persist into a writer
 process; the all_gather becomes per-rank TCPStore acks once the chunk plan is cached.
@@ -222,6 +230,8 @@ its own test: save, draw, load, draw again, compare (Python, NumPy, torch).
 `make resume-demo` does the same through the real CLI: `torchrun` with 2 ranks, `SIGKILL` after
 step 25 with checkpoints every 10 steps, restart with `--resume auto` (the default). It resumes from
 step 20, and all 30 logged steps match the uninterrupted run in loss and `batch_hash`.
+`metrics.jsonl` is append-only: a resumed run re-logs the steps after its checkpoint (the last
+record per step wins), and a SIGKILL can leave a torn last line, which readers skip.
 
 ### 2.5 Measured (laptop CPU, synchronous; not a published claim)
 
