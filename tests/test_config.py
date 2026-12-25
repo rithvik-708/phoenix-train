@@ -60,3 +60,12 @@ def test_trainer_rejects_dataset_with_larger_vocab(small_dataset):
     manifest = DatasetManifest.load(small_dataset)  # vocab 2048 > 1024
     with pytest.raises(ValueError, match="vocab"):
         Trainer.check_vocab(cfg, manifest)
+
+
+def test_checkpoint_cadence_is_not_part_of_the_hash():
+    base = from_dict({"name": "x"})
+    other = from_dict({"name": "x", "ckpt": {"every": 50, "keep": 5}})
+    assert base.config_hash() == other.config_hash()
+    assert other.ckpt.every == 50
+    with pytest.raises(ValueError):
+        from_dict({"name": "x", "ckpt": {"keep": 0}})

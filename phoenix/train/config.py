@@ -89,9 +89,22 @@ class DataConfig:
     verify_on_fetch: bool = True
 
 
-# Fields that change how data is fetched, never which data is read: not part of config_hash,
-# so a resumed run may move its cache or change prefetching.
-_HASH_EXCLUDE = {"data": {"cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"}}
+@dataclass(frozen=True)
+class CkptConfig:
+    every: int = 0  # save every N steps; 0 = never
+    keep: int = 3  # committed checkpoints to retain
+
+    def __post_init__(self) -> None:
+        if self.every < 0 or self.keep < 1:
+            raise ValueError(f"ckpt.every must be >= 0 and ckpt.keep >= 1, got {self}")
+
+
+# Fields that change how data is fetched or how often state is saved, never what is computed:
+# not part of config_hash, so a resumed run may move its cache or change its checkpoint cadence.
+_HASH_EXCLUDE = {
+    "data": {"cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"},
+    "ckpt": {"every", "keep"},
+}
 
 
 @dataclass(frozen=True)
@@ -100,6 +113,7 @@ class Config:
     model: ModelConfig = field(default_factory=ModelConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     data: DataConfig = field(default_factory=DataConfig)
+    ckpt: CkptConfig = field(default_factory=CkptConfig)
 
     def __post_init__(self) -> None:
         if self.train.seq_len > self.model.max_seq_len:
@@ -109,11 +123,13 @@ class Config:
         return dataclasses.asdict(self)
 
     def config_hash(self) -> str:
-        """sha256 of the canonical JSON form. Stored in checkpoint manifests (week 3)."""
+        """sha256 of the canonical JSON form. Stored in checkpoint manifests; resume checks it."""
         d = self.to_dict()
         for section, keys in _HASH_EXCLUDE.items():
             for k in keys:
                 d[section].pop(k, None)
+            if not d[section]:
+                del d[section]  # adding a section of excluded fields must not change the hash
         blob = json.dumps(d, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -136,6 +152,7 @@ def from_dict(raw: dict[str, Any], **train_overrides: Any) -> Config:
         model=_build(ModelConfig, raw.get("model")),
         train=_build(TrainConfig, train_raw),
         data=_build(DataConfig, raw.get("data")),
+        ckpt=_build(CkptConfig, raw.get("ckpt")),
     )
 
 

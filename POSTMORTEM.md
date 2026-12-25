@@ -2,6 +2,25 @@
 
 Real problems hit during development, newest first.
 
+## 2026-12-25: the first kill-and-resume demo didn't kill anything
+
+**Symptom.** The first end-to-end CLI demo (SIGKILL a 2-rank run at step 25, resume) reported
+30/30 steps bitwise equal, but `metrics.jsonl` had 40 lines, not the expected 25 + 10.
+
+**Cause.** The run was launched as `setsid torchrun ... &`, and the kill was `kill -9 -- -$!`.
+`setsid` forks when its caller leads a process group, so `$!` was the short-lived parent: the
+kill hit no process (`No such process`, which I missed in the output). The "killed" run finished
+to step 30 while the "resumed" run wrote into the same checkpoint root at the same time. The
+result looked like success and proved nothing.
+
+**Fix.** Kill by command line (`pkill -9 -f -- "--out <run dir>"`), then check that no process
+matches before resuming, and fail if one does. That's now `scripts/resume_demo.sh` (`make resume-demo`).
+The rerun killed at step 25 (25 lines), resumed from step 20, and all 30 steps matched.
+
+**Lesson.** Check the demo itself: count the side effects you expect (log lines, directories) and
+not only the final comparison. It also exposed a real gap: nothing stops two jobs writing one
+checkpoint root. Recorded in DESIGN.md §2.6; week 6 adds a lock.
+
 ## 2026-12-25: prefetch evicted the block it was about to need (hidden by a flattering metric)
 
 **Symptom.** None at first: the cache's hit rate was ~0.998 everywhere. That hit rate counted every

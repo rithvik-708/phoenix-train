@@ -1,6 +1,6 @@
 # phoenix-train design
 
-Sections fill in as each week lands. Week 2: the data path.
+Sections fill in as each week lands. Week 2: the data path. Week 3: the synchronous checkpointer.
 
 ## 1. Data: deterministic streaming loader
 
@@ -120,3 +120,118 @@ For a slow or remote source (a network mount today, S3/MinIO in the stretch goal
   little is evicted, so there are fewer loads to divide those 4 cold misses by. Peak bytes stayed
   within the limit in every row. With a local source, prefetch always finished in time
   (0 waits); a slow remote source will show waits.
+
+## 2. Checkpointer (synchronous, week 3)
+
+Code: `phoenix/ckpt/`. Spec: [SPEC §3.2](docs/SPEC.md).
+
+### 2.1 What is saved
+
+| State | Where | Form |
+|---|---|---|
+| Parameters, persistent buffers | `model/<fqn>` | tensor chunks |
+| Optimizer state | `optim/<param fqn>/<key>` (`exp_avg`, `exp_avg_sq`, `step`) | tensor chunks |
+| Optimizer hyper-parameters per group, incl. the scheduled `lr` | `state.optimizer.param_groups` (params listed by FQN) | JSON |
+| LR scheduler | `state.scheduler` | JSON |
+| Step, loader `{epoch, samples_consumed}`, full config | `state` | JSON |
+| Python / NumPy / torch (and CUDA) RNG, per rank | `ranks[r].rng` | JSON (torch state base64) |
+
+Nothing is pickled, so loading a checkpoint never runs code. Optimizer state is keyed by the
+parameter's FQN, never by index or `id()`, so it survives a model rebuilt in another process.
+
+Observed on torch 2.16 (FSDP2, W=3): Adam's `exp_avg`/`exp_avg_sq` are DTensors with the
+parameter's `Shard(0)` placement; `step` is a plain 0-dim fp32 CPU tensor, the same on every rank.
+So moments are sharded like their parameter, and `step` is replicated: rank 0 writes it once.
+
+Two things that would silently break bitwise resume, both covered:
+- `LambdaLR.load_state_dict` restores the scheduler's counters but **not** `param_groups["lr"]`,
+  so the first resumed step would run at a fresh scheduler's lr. The param groups are restored
+  explicitly from the checkpoint.
+- An optimizer that hasn't stepped has no state. Loading rebuilds `opt.state` from the checkpoint
+  (cleared first, never merged), so a step-0 checkpoint loads as "no optimizer state".
+
+### 2.2 Format (version 1)
+
+```
+<root>/LATEST                  "step_00000020" (a hint; not trusted on load)
+<root>/step_00000020/rank{r}.bin
+<root>/step_00000020/manifest.json   <- written last: the checkpoint exists iff this exists
+```
+
+A rank file is its chunks back to back, each at a 4 KiB-aligned offset (mmap / O_DIRECT later).
+Per tensor the manifest has `global_shape`, `dtype`, `placement` (`shard0` | `replicate`) and
+chunks `{rank, file, byte_offset, nbytes, global_offsets, local_shape, checksum}`. A chunk is
+the rectangle `[global_offsets, global_offsets + local_shape)` of the global tensor; for FSDP2
+that's rows `[min(r·⌈n/W⌉, n), min((r+1)·⌈n/W⌉, n))`, and zero-row chunks are written as
+`nbytes = 0` (tested: dim0 = 2 at W = 3 gives rows `[1, 1, 0]`). Snapshot checks each local shard
+against this formula, so an FSDP2 change to its sharding fails loudly at save time. The rectangles
+are what week 4 needs to load at another W; the format won't change for it.
+
+### 2.3 Commit protocol
+
+```
+all ranks: snapshot (copy writable local shards to host)
+rank 0:    remove any leftover dir at this step; mkdir          -- barrier
+all ranks: write rank{r}.bin.tmp, fsync, rename -> rank{r}.bin, fsync dir
+all ranks: all_gather chunk tables + checksums + RNG to rank 0
+rank 0:    manifest.json (tmp, fsync, rename, dir fsync)       <- COMMIT
+rank 0:    LATEST (same), then retention                        -- barrier
+```
+
+- **Commit point = the manifest rename.** Tested by crashing a process (`os._exit`) at each of
+  five named points (`after_rank_tmp`, `after_rank_file`, `before_manifest`, `after_manifest`,
+  `after_latest`): load lands on the new checkpoint iff the crash came after the manifest rename,
+  and the next save succeeds over whatever was left.
+- **Load scans, it doesn't trust LATEST.** A crash between the manifest and LATEST leaves LATEST
+  one save behind; the scan still finds the committed checkpoint.
+- **Load verifies before it touches anything.** Every rank reads and checksums all of its chunks
+  into memory, then one `all_reduce(MIN)` decides. If any rank failed, all ranks skip to the
+  previous checkpoint together, and the reason is logged and returned. If none is usable, the
+  model and optimizer are untouched.
+- **Mismatches are errors, not fallbacks.** A different world size (until week 4) or config hash
+  raises: falling back would silently resume older state. `ckpt.every`/`ckpt.keep` are excluded from
+  the config hash, like the cache settings.
+- **Retention** runs after the commit, so it can never delete the newest checkpoint: keep the last
+  K committed, and remove incomplete step dirs older than the newest committed one.
+- **Re-saving a step that exists** (a resumed run reaching a step whose directory a crash left
+  behind, or a fallback past a corrupt one) removes the old directory first, with a log line.
+
+Week 5 replaces snapshot with pinned buffers on a side stream and moves persist into a writer
+process; the all_gather becomes per-rank TCPStore acks once the chunk plan is cached.
+
+### 2.4 Bitwise resume
+
+`tests/test_ckpt_resume.py`, W = 2 and W = 3 (uneven shards): a reference run trains 9 steps. A
+second run checkpoints at step 3 (inside the 5-step warmup, so lr changes every step), trains to
+step 5 and `os._exit`s. Fresh processes resume and train to 9. Losses at steps 4–9 are equal
+as floats, and every parameter and every optimizer tensor is `torch.equal` to the reference.
+
+The test discriminates. Breaking one restore at a time (W=2):
+
+| Restore skipped | Losses equal | Params equal |
+|---|---|---|
+| optimizer state | no (from step 5) | no |
+| param-group lr | no (from step 5) | no |
+| scheduler | no (later steps) | no |
+| loader position | no (from step 4) | no |
+| RNG | yes | yes |
+
+RNG doesn't show because the model draws no random numbers while training (no dropout). It has
+its own test: save, draw, load, draw again, compare (Python, NumPy, torch).
+
+`make resume-demo` does the same through the real CLI: `torchrun` with 2 ranks, `SIGKILL` after
+step 25 with checkpoints every 10 steps, restart with `--resume auto` (the default). It resumes from
+step 20, and all 30 logged steps match the uninterrupted run in loss and `batch_hash`.
+
+### 2.5 Measured (laptop CPU, synchronous; not a published claim)
+
+`tiny` (10.0M params) at W=2: one checkpoint is 116 MB (params + Adam moments, fp32, ~12 B/param).
+A synchronous save blocks for 340–440 ms (`ckpt_blocking_ms`); load including verification is
+60–140 ms. These numbers are the "before" for week 5's async path.
+
+### 2.6 Known limits
+
+- **One writer per checkpoint root.** Nothing stops two jobs that share a root from interleaving
+  saves (see POSTMORTEM 2026-12-25). Week 6's launcher will take a lock.
+- Load reads this rank's whole state into memory before applying it (2× host memory for that
+  rank's shard). Not yet measured at GPU sizes; week 4's ranged reads are the place to fix it.
