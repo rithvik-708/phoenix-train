@@ -727,7 +727,7 @@ passes the same checks in about 80 s.
 - **Not watched:** startup, checkpoint loading and the final save in `close()` are covered
   only by the process-group timeout. A W=1 job has no peer to notice a stopped rank: the
   injector refuses that case, and real single-process jobs aren't protected.
-- **Disk full on the laptop is injected, not real.** The real-tmpfs test runs only in CI.
+- **Disk full on the laptop is injected, not real.** The real-tmpfs test runs only in CI (it passed there, PR #5).
 - Writer kills land at 4 MiB / 1 ms resolution: on `tiny` usually inside the fsync, not at
   the exact byte.
 - **A whole-node stall looks like a hang.** One appeared during an OOM (POSTMORTEM), and
@@ -736,3 +736,132 @@ passes the same checks in about 80 s.
 - Compressed time: MTBF of minutes on a model whose steps take a second. The Young/Daly
   comparison is about whether the accounting is internally consistent, not about a real
   cluster's numbers. The week-7 GPU run sweeps T (SPEC E4).
+
+## 6. GPU experiments (week 7)
+
+Week 7 is the paid 4× A100 session (SPEC §5–6). This section covers what was built so that
+session is push-button. **Nothing in it has run on a GPU yet:** every script was rehearsed
+on the laptop CPU at `tiny` scale (`make bench-dry`), and the order of operations is in
+[docs/RUNBOOK-gpu.md](docs/RUNBOOK-gpu.md).
+
+### 6.1 Sharded model init (`build_model`)
+
+Weeks 1–6 built the full model on every rank, then sharded it. At 3b that would be ~12.5 GB
+of fp32 per rank in host RAM (50 GB on the node) before a single shard exists. Now the model
+is built on the meta device, sharded, and `to_empty()` allocates only the local shards. Each
+parameter's seeded initial value is then generated full-size on CPU, one parameter at a time,
+in the same order and from the same generator as before, and each rank copies its slice
+(`distribute_tensor(..., src_data_rank=None)`: local slicing, no communication). Peak extra
+host memory is one parameter (the 3b embedding, ~0.6 GB). The values are bitwise what the
+old path produced (`test_sharded_init_is_bitwise_the_full_init`, W = 1, 2, 3), so every
+earlier resume and determinism result still holds.
+
+### 6.2 The DCP baseline as a checkpointer (`phoenix/ckpt/dcp_ckpt.py`)
+
+E1 needs DCP's save numbers, and E4 needs a DCP *training run* that crashes and resumes. So
+DCP is wrapped behind the same interface as phoenix's checkpointers (`ckpt.mode` = `dcp`,
+`dcp_async`, `dcp_async_proc`). Model and optimizer go through
+`get_state_dict` → `dcp.save` / `dcp.async_save` → `dcp.load` → `set_state_dict` untouched,
+including DCP's own resharding. The wrapper adds only what a resumable run needs and DCP does
+not store: step, scheduler, loader position, per-rank RNG and config hash. They go in a
+`manifest.json` that rank 0 writes after DCP finished, followed by the same atomic directory
+rename phoenix uses, so the supervisor's "newest step with a manifest" rule works unchanged.
+
+Fairness notes:
+- **The wrapper's cost** is one `all_gather_object` of RNG states plus a small JSON write and
+  a rename: milliseconds, against DCP saves of seconds at 1b.
+- **Thread-based async** runs its collectives on a separate gloo group, as the DCP docs
+  advise. On the training group they would interleave with training's collectives.
+- **Time-to-durable** is stamped by a callback on DCP's future, not when the training loop
+  next polls. Polling happens between steps and would round DCP up to a whole step (seen on
+  CPU: 1.9 s vs. ~0.2 s).
+- **DCP's process-based executor** is a module-level singleton that stops only from a
+  finalizer, which `os._exit` never runs, so `close()` stops it explicitly.
+- **Verification:** DCP stores no checksums, so the chaos harness's end-of-run check for DCP
+  directories is weaker: the metadata parses, and every file it names exists and is long
+  enough.
+
+### 6.3 What E1/E2 measure (`bench/e1_stall.py`)
+
+One model per size is built once. Each method gets a fresh checkpointer:
+- **Saves:** 4 per method. The first is reported separately: it pays writer start, staging
+  allocation, pinning and DCP planning.
+- **Blocking stall δ:** the max over ranks for each save, since every rank must return
+  before the next step's collectives.
+- **Time-to-durable:** from the save() call to the commit.
+- **Step-time dip:** mean step time while a save is in flight, divided by the reference step
+  time with none in flight, minus 1. The ranks decide *together*, each step, whether any save
+  is still in flight. Deciding per rank let one rank run extra steps alone and pair its
+  collectives with the wrong ones; this was caught in the CPU rehearsal.
+- **Peak host RAM:** node-wide `MemTotal − MemAvailable` (this counts `/dev/shm` staging,
+  pinned pages and every process), sampled every 50 ms by a separate process so sampling
+  takes no GIL time. Reported as the peak during a method's saves minus the level just
+  before.
+- **Effective GB/s:** checkpoint bytes on disk divided by time-to-durable, also given as a
+  share of the `fio` sequential-write bandwidth recorded by `scripts/gpu_env.sh`.
+
+**E2 ladder order (a deviation from SPEC §5).** The spec lists pinned → side stream → writer
+process. Here the order is sync → writer process → pinned → side stream → plan cache → dedup
+balance. Pinning and the side stream only pay off once the copy is decoupled from the write,
+and this order turns on exactly one switch per rung. The switches are `ckpt.pin`,
+`ckpt.side_stream` and `ckpt.plan_cache` (all on by default, excluded from the config hash).
+
+### 6.4 E3–E5 on the chaos harness
+
+- **E3** gives each model a fixed schedule: 3 crashes at W=4, a lost GPU (W=3, resharded),
+  then 3 crashes at W=3. The breakdown comes from the trainer's startup events (§5.4).
+  `init_process_group` now gets `device_id` on CUDA, so NCCL communicators are created
+  eagerly and land in the "rendezvous" phase instead of hiding in the first step.
+- **E4** runs each (method, T) for exactly `--window-s` seconds (`--stop-after-s` in
+  `phoenix.chaos.run`), with the *same seed*, so every run sees the same fault times. The
+  comparison across T and between phoenix and DCP is then paired, not just averaged. The plot
+  overlays Young/Daly from each method's measured δ, R and MTBF and marks T_opt.
+- **E5** runs the uninterrupted W=4 run, then the same run SIGKILLed after step k and resumed
+  on W=2. It reports batch-hash matches over every step and the max |Δloss|.
+- **Disk:** every run deletes its checkpoints once its report is written; a sweep would
+  otherwise fill the disk.
+
+**Synthetic data on the GPU box (a deviation).** The benchmarks train on the synthetic Markov
+corpus at GPT-2 vocab: 1B tokens generated in about a minute, against a long FineWeb-Edu
+download on paid time. Checkpoint size, stall, restart time and goodput do not depend on the
+text. The loss curves in E5 are on synthetic data, and the README says so.
+
+### 6.5 torch on the GPU box
+
+The lockfile pins torch 2.16.0 from the CPU index (laptop and CI). `scripts/gpu_setup.sh`
+swaps in the CUDA build of the same version (`torch==2.16.0+cu132`). That build exists
+only for CUDA 13.2, which needs an R580+ driver. The install uses the PyTorch index alone:
+with PyPI as an extra index, uv resolved `torch==2.16.0` from PyPI instead (caught with
+`--dry-run`). On an older driver the script stops rather than run an untested torch;
+`PHOENIX_TORCH` overrides it.
+`UV_NO_SYNC=1` stops later `uv run` calls from restoring the CPU wheel.
+
+### 6.6 Restart-path fixes found while scripting
+
+- **No seeded init on resume.** The trainer CLI builds the model uninitialized when it will
+  resume and runs the seeded init only if no checkpoint loads. Generating it costs ~6 s per
+  rank at 1b and ~16 s at 3b (one thread under torchrun), and every restart paid it just to
+  overwrite it. A fresh start reports it as the `init` phase.
+- **Killing a torchrun job means killing its ranks.** torchrun starts every rank in its own
+  session (`start_new_session=True` in torch's subprocess handler), so `killpg` on torchrun
+  leaves the ranks training. E5 kills ranks by pidfile and fails if any process of the run
+  survives, as the supervisor and `resume_demo.sh` already did.
+- **Benchmarks pin W.** `chaos.run --permanent-after` passes the supervisor's
+  no-progress threshold through. E3 and E4 set it to 1000, so W changes only when a fault
+  asks for it. A 3b crash landing before the next checkpoint would otherwise shrink W on its
+  own and mix up E3's same-W and resharded rows.
+- **A timed run must last its window.** Under `--stop-after-s`, `finished` passes only if
+  the harness itself stopped the run at the window. E4 records no goodput for a run whose
+  checks failed and lists it as rejected.
+
+### 6.7 Not verified yet
+
+All of it on GPU:
+- `cudaHostRegister` on a `/dev/shm` mapping;
+- the side-stream copy;
+- NCCL init with `device_id`;
+- the watchdog while ranks block in NCCL;
+- the DCP baselines on CUDA;
+- the 3b memory budget.
+
+`scripts/gpu_smoke.sh` exercises each of these before the paid run list starts.

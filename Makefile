@@ -6,7 +6,7 @@ RUN_ID ?= tiny-w$(NPROC)
 export CUDA_VISIBLE_DEVICES :=
 export OMP_NUM_THREADS ?= 2
 
-.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo elastic-demo bench-ckpt chaos-smoke chaos
+.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo elastic-demo bench-ckpt chaos-smoke chaos bench-dry bench-all plots gpu-setup gpu-smoke
 
 setup:
 	uv sync --frozen
@@ -63,7 +63,7 @@ resume-demo: data-tiny
 	scripts/resume_demo.sh
 
 elastic-demo: data-tiny
-	scripts/resume_demo.sh 30 25 10 4 2
+	scripts/resume_demo.sh 30 25 10 3 2  # 3 -> 2, not 4: laptop RAM (POSTMORTEM: OOM)
 
 spike:
 	OMP_NUM_THREADS=1 uv run python scripts/spike_fsdp2_cpu.py
@@ -89,3 +89,20 @@ chaos: data-tiny
 		--nproc 3 --min-nproc 2 --steps $(CHAOS_STEPS) --ckpt-every 20 --hang-timeout-s 10 \
 		--duration-s 1800 --mtbf-s 150 --seed 0 --out runs/chaos \
 		--report results/cpu-laptop/chaos_30min.json
+
+# Week 7: GPU experiments E1-E5 (docs/RUNBOOK-gpu.md). bench-dry is the laptop-safe CPU
+# rehearsal of the whole run list at tiny scale; the rest run on the rented GPU box only.
+bench-dry: data-tiny
+	scripts/bench_dry.sh
+
+gpu-setup:
+	scripts/gpu_setup.sh
+
+gpu-smoke:
+	UV_NO_SYNC=1 scripts/gpu_smoke.sh
+
+bench-all:
+	UV_NO_SYNC=1 scripts/bench_all.sh
+
+plots:
+	uv run --group bench python bench/plot.py $(RESULTS)

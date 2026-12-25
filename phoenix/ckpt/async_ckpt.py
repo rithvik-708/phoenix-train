@@ -45,6 +45,8 @@ from phoenix.ckpt.checkpointer import Checkpointer, LoadResult, SaveStats, _defa
 from phoenix.ckpt.state import TensorEntry, rng_state
 
 BACKPRESSURE = ("block", "skip")
+# Where staging buffers live (default /dev/shm). Containers often cap /dev/shm at 64 MB.
+STAGING_DIR_ENV = "PHOENIX_STAGING_DIR"
 
 
 @contextlib.contextmanager
@@ -68,7 +70,9 @@ class Staging:
 
     def __init__(self, nbytes: int, rank: int, pin: bool):
         self.nbytes = max(nbytes, fmt.ALIGN)
-        base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+        base = os.environ.get(STAGING_DIR_ENV) or (
+            "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+        )
         path = os.path.join(base, f"phoenix-staging-{os.getpid()}-{rank}-{uuid.uuid4().hex[:8]}")
         self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         os.unlink(path)
@@ -175,6 +179,9 @@ class AsyncCheckpointer(Checkpointer):
         backpressure: str = "block",
         commit_timeout_s: float = 600.0,
         writer_fault: Callable[[int], dict[str, Any] | None] | None = None,
+        pin: bool = True,
+        side_stream: bool = True,
+        plan_cache: bool = True,
     ):
         super().__init__(root, keep, rank, world_size, log=log, balanced_dedup=balanced_dedup)
         if backpressure not in BACKPRESSURE:
@@ -182,6 +189,7 @@ class AsyncCheckpointer(Checkpointer):
         self.backpressure = backpressure
         self.commit_timeout_s = commit_timeout_s
         self.writer_fault = writer_fault
+        self.pin, self.side_stream, self.plan_cache = pin, side_stream, plan_cache
         # Names this run's in-flight directories; agreed once here, never per save.
         self.run_id: str = self._broadcast(uuid.uuid4().hex[:8])
         self._seq = 0
@@ -283,8 +291,8 @@ class AsyncCheckpointer(Checkpointer):
 
         entries = self.entries(model, opt)
         sig = self._signature(entries)
-        if sig != self._plan_sig:
-            if self._plan_sig is not None:
+        if sig != self._plan_sig or not self.plan_cache:
+            if self._plan_sig is not None and sig != self._plan_sig:
                 self._log("tensor layout changed: re-planning the checkpoint layout")
             self._make_plan(entries)
             self._plan_sig = sig
@@ -293,7 +301,7 @@ class AsyncCheckpointer(Checkpointer):
         t_plan = time.perf_counter()
         self.plan_ms.append((t_plan - t_wait) * 1e3)
         on_gpu = any(e.local.is_cuda for e in entries)
-        writer = self._ensure_writer(pin=on_gpu)
+        writer = self._ensure_writer(pin=on_gpu and self.pin)
 
         with _nvtx("ckpt/snapshot"):
             self._snapshot_into_staging(entries, on_gpu)
@@ -347,12 +355,16 @@ class AsyncCheckpointer(Checkpointer):
                 if e.write:
                     st.view(self._offsets[e.key], e.local).copy_(e.local.detach())
             return
-        # GPU (untested on CPU-only machines): copies on a side stream, ordered after the
-        # optimizer step already queued on the current stream; return once they completed.
-        if self._cuda_stream is None:
-            self._cuda_stream = torch.cuda.Stream()
-        s = self._cuda_stream
-        s.wait_stream(torch.cuda.current_stream())
+        # GPU: copies on a side stream, ordered after the optimizer step already queued on the
+        # current stream; return once they completed. side_stream=False (E2 ablation) issues
+        # them on the current stream instead.
+        if not self.side_stream:
+            s = torch.cuda.current_stream()
+        else:
+            if self._cuda_stream is None:
+                self._cuda_stream = torch.cuda.Stream()
+            s = self._cuda_stream
+            s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for e in entries:
                 if e.write:

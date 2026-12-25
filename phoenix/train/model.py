@@ -6,6 +6,7 @@ Deliberately minimal. The infra around it is the product.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 
 import torch
 import torch.nn.functional as F
@@ -106,18 +107,31 @@ class Transformer(nn.Module):
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
 
-    def init_weights(self, seed: int) -> None:
-        """Seeded init, independent of world size and of the global RNG stream."""
+    def init_values(self, seed: int) -> Iterator[tuple[str, torch.Tensor]]:
+        """The seeded initial value of every parameter, full-size on CPU, one at a time, in
+        parameter order. Independent of world size and of the global RNG stream."""
         g = torch.Generator().manual_seed(seed)
         std = 0.02
         out_std = std / math.sqrt(2 * self.cfg.n_layers)
+        for name, p in self.named_parameters():
+            if p.ndim == 1:
+                yield name, torch.ones(p.shape)  # RMSNorm weights
+                continue
+            s = out_std if name.endswith(("attn.wo.weight", "ffn.w2.weight")) else std
+            yield name, torch.randn(p.shape, generator=g) * s
+
+    def init_weights(self, seed: int) -> None:
+        params = dict(self.named_parameters())
         with torch.no_grad():
-            for name, p in self.named_parameters():
-                if p.ndim == 1:
-                    p.fill_(1.0)  # RMSNorm weights
-                    continue
-                s = out_std if name.endswith(("attn.wo.weight", "ffn.w2.weight")) else std
-                p.copy_(torch.randn(p.shape, generator=g) * s)
+            for name, value in self.init_values(seed):
+                params[name].copy_(value)
+
+    def reset_buffers(self, device: torch.device | str = "cpu") -> None:
+        """Recompute the RoPE tables (after to_empty() on a model built on the meta device)."""
+        c = self.cfg
+        cos, sin = rope_tables(c.d_model // c.n_heads, c.max_seq_len, c.rope_theta)
+        self.rope_cos = cos.to(device)
+        self.rope_sin = sin.to(device)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         x = self.tok_emb(tokens)

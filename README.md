@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml/badge.svg)](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml)
 
-> **Status: work in progress (week 6 of 8).** No performance claims yet. Every number in this README
+> **Status: work in progress (week 7 of 8: GPU experiments scripted, not yet run).** No performance claims yet. Every number in this README
 > will be measured and linked to raw results in `results/`. The target claim is in [docs/SPEC.md](docs/SPEC.md) §0.
 
 ## What works today
@@ -74,11 +74,12 @@ make train-tiny    # 2 gloo ranks, 50 steps -> runs/tiny-w2/metrics.jsonl
 make data          # FineWeb-Edu, GPT-2 BPE, 500M tokens (long download; GPU configs use it)
 make bench-e6      # loader throughput, seek time, cache sweep
 make resume-demo   # SIGKILL a 2-rank run mid-training, resume, compare all steps bitwise
-make elastic-demo  # same, but kill at 4 ranks and resume on 2
+make elastic-demo  # same, but kill at 3 ranks and resume on 2
 make bench-ckpt    # checkpoint stall: sync vs async, plan cache, writer cost, dedup balance
 make chaos-smoke   # every fault kind once under phoenix-run (W=2): a few minutes
 make chaos         # 30 min of Poisson faults at W=3 -> results/cpu-laptop/chaos_30min.json
 make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
+make bench-dry     # the week-7 GPU run list (E1-E5 + plots) rehearsed on CPU at tiny scale
 ```
 
 ## Roadmap
@@ -91,7 +92,7 @@ make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 | 4 ✅ | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
 | 5 ✅ (CPU) | Async: staging buffer, writer process, plan cache, dedup, 200-kill crash test. The GPU side-stream path and nsys trace are still to run |
 | 6 ✅ (CPU) | Supervisor, heartbeat watchdog, chaos harness, goodput accounting; 30-min CPU chaos run recovers from every fault type. NCCL hangs and a real-disk quota on the GPU node are still to run |
-| 7 | 4× A100 benchmarks against PyTorch DCP |
+| 7 (scripted) | 4× A100 benchmarks against PyTorch DCP: E1–E5 scripts, DCP baseline checkpointer, sharded init, plots; rehearsed on CPU (`make bench-dry`), GPU session pending ([runbook](docs/RUNBOOK-gpu.md)) |
 | 8 | Write-up |
 
 ## Out of scope
@@ -105,4 +106,5 @@ framework: the trainer is deliberately minimal and the infrastructure is the pro
 - [DESIGN.md](DESIGN.md): data loader and checkpoint formats, commit protocol, design choices
 - [docs/notes/fsdp2-sharding.md](docs/notes/fsdp2-sharding.md): observed FSDP2 dim-0 sharding (uneven and empty shards)
 - [docs/notes/ft-spike.md](docs/notes/ft-spike.md): what torchrun and gloo do when a rank hangs
+- [docs/RUNBOOK-gpu.md](docs/RUNBOOK-gpu.md): the GPU session (E1–E5): what to rent, the run list, time and cost
 - [POSTMORTEM.md](POSTMORTEM.md): what broke during development and why

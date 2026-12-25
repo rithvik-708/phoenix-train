@@ -97,3 +97,25 @@ def test_metrics_jsonl_has_every_field(runs):
         json.loads(x)["batch_hash"] for x in (runs[3] / "metrics.jsonl").read_text().splitlines()
     ]
     assert hashes == other  # W=2 and W=3 read the same samples every step
+
+
+def _init_worker(rank, world, out_dir, data_path):
+    from phoenix.train.model import Transformer
+    from phoenix.train.trainer import build_model
+
+    cfg = small_config(data_path)
+    info = init_distributed(timeout_s=120)
+    model = build_model(cfg, info)
+    ref = Transformer(cfg.model)
+    ref.init_weights(cfg.train.seed)
+    ref_params = dict(ref.named_parameters())
+    for name, p in model.named_parameters():
+        assert torch.equal(p.full_tensor(), ref_params[name].detach()), (name, world)
+    assert torch.equal(model.rope_cos, ref.rope_cos) and torch.equal(model.rope_sin, ref.rope_sin)
+    shutdown_distributed()
+
+
+@pytest.mark.parametrize("world", [1, 2, 3])
+def test_sharded_init_is_bitwise_the_full_init(tmp_path, small_dataset, world):
+    # build_model materializes only local shards (meta-device build); values must not change.
+    run_distributed(_init_worker, world, str(tmp_path), str(small_dataset))

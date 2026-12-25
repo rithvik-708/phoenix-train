@@ -87,8 +87,27 @@ def test_checkpoint_mode_settings_are_not_part_of_the_hash():
         {"backpressure": "skip"},
         {"dedup": "rank0"},
         {"commit_timeout_s": 5.0},
+        {"mode": "dcp"},
+        {"mode": "dcp_async_proc"},
+        {"pin": False, "side_stream": False, "plan_cache": False},  # E2 ablation switches
     ):
         assert from_dict({"name": "x", "ckpt": ckpt}).config_hash() == base.config_hash()
     for bad in ({"mode": "fast"}, {"backpressure": "drop"}, {"dedup": "none"}):
         with pytest.raises(ValueError):
             from_dict({"name": "x", "ckpt": bad})
+
+
+def test_gpu_configs_shapes_and_param_counts():
+    """The week-7 configs, checked on the meta device: no memory, safe on the laptop."""
+    import torch
+
+    from phoenix.train.model import Transformer, param_count
+
+    expect = {"125m": (110e6, 140e6), "1b": (1.1e9, 1.25e9), "3b": (2.9e9, 3.3e9)}
+    for name, (lo, hi) in expect.items():
+        cfg = load_config(f"configs/{name}.yaml")
+        with torch.device("meta"):
+            n = param_count(Transformer(cfg.model))
+        assert lo < n < hi, (name, n)
+        for w in (1, 2, 3, 4):
+            assert cfg.train.grad_accum(w) >= 1
