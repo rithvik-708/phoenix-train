@@ -2,7 +2,7 @@
 
 **Fault-tolerant FSDP2 training with near-zero-stall async checkpointing, load-time resharding, and an elastically deterministic data loader.**
 
-<!-- CI badge goes here once the GitHub repo exists. -->
+[![ci](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml/badge.svg)](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml)
 
 > **Status: work in progress (week 1 of 8).** No performance claims yet. Every number in this README
 > will be measured and linked to raw results in `results/`. The target claim is in [docs/SPEC.md](docs/SPEC.md) §0.
@@ -31,7 +31,7 @@ make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 
 | Week | Deliverable |
 |---|---|
-| 1 ✅ (local; CI not yet run) | Trainer (`tiny`, FSDP2 on gloo), JSONL metrics, CI skeleton |
+| 1 ✅ | Trainer (`tiny`, FSDP2 on gloo), JSONL metrics, CI skeleton |
 | 2 | Data prep + deterministic streaming loader with 2-integer resumable state |
 | 3 | Sync checkpointer: manifest, two-phase commit, RNG/loader state, **bitwise resume test** |
 | 4 | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
