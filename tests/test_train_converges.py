@@ -1,9 +1,8 @@
 import pytest
 import torch
-import torch.distributed as dist
 from _dist import run_distributed, small_config
 
-from phoenix.train.trainer import Trainer, init_distributed
+from phoenix.train.trainer import Trainer, init_distributed, shutdown_distributed
 
 pytestmark = pytest.mark.distributed
 
@@ -16,7 +15,7 @@ def _worker(rank, world, out, data_path, cache_dir):
     tr.close()
     if rank == 0:
         torch.save({"losses": losses, "hit_rate": stats.hit_rate}, out)
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 def test_two_rank_run_converges_through_cached_loader(tmp_path, small_dataset):

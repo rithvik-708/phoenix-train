@@ -13,7 +13,7 @@ import pytest
 import torch.distributed as dist
 from _dist import run_distributed, small_config
 
-from phoenix.train.trainer import Trainer, init_distributed
+from phoenix.train.trainer import Trainer, init_distributed, shutdown_distributed
 
 pytestmark = pytest.mark.distributed
 N, K, KILL = 10, 4, 6
@@ -29,7 +29,7 @@ def _straight(rank, world, out_dir, data_path):
     tr = Trainer(_cfg(data_path), info, metrics_path=f"{out_dir}/straight.jsonl")
     tr.fit(N)
     tr.close()
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 def _killed(rank, world, out_dir, data_path):
@@ -49,7 +49,7 @@ def _resumed(rank, world, out_dir, data_path):
     assert res is not None and res.step == K and res.saved_world_size != world
     tr.fit(N)
     tr.close()
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 def _records(path):

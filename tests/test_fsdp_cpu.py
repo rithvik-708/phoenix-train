@@ -5,10 +5,9 @@ import math
 
 import pytest
 import torch
-import torch.distributed as dist
 from _dist import run_distributed, small_config
 
-from phoenix.train.trainer import Trainer, init_distributed
+from phoenix.train.trainer import Trainer, init_distributed, shutdown_distributed
 
 pytestmark = pytest.mark.distributed
 STEPS = 3
@@ -37,7 +36,7 @@ def _train_worker(rank, world, out_dir, data_path):
     if rank == 0:
         torch.save({"losses": losses, "params": full}, f"{out_dir}/result.pt")
     tr.close()
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 @pytest.fixture(scope="module")

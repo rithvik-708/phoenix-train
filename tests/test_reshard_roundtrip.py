@@ -13,6 +13,7 @@ import torch.distributed as dist
 from _dist import run_distributed
 
 from phoenix.ckpt.checkpointer import Checkpointer
+from phoenix.train.trainer import shutdown_distributed
 
 pytestmark = pytest.mark.distributed
 WORLDS = (1, 2, 3, 4)
@@ -52,7 +53,7 @@ def _save(rank, world, root):
     Checkpointer(f"{root}/w{world}", rank=rank, world_size=world).save(3, model, opt)
     if rank == 0:
         torch.save(ref, f"{root}/w{world}/ref.pt")
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 def _load(rank, world, root):
@@ -71,7 +72,7 @@ def _load(rank, world, root):
         stats[saved_w] = [res.bytes_read, res.bytes_needed]
     with open(f"{root}/load_w{world}_rank{rank}.json", "w") as f:
         json.dump(stats, f)
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 @pytest.fixture(scope="module")

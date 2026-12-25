@@ -16,7 +16,7 @@ import torch.distributed as dist
 from _dist import run_distributed, small_config
 
 from phoenix.ckpt.checkpointer import Checkpointer
-from phoenix.train.trainer import Trainer, init_distributed
+from phoenix.train.trainer import Trainer, init_distributed, shutdown_distributed
 
 pytestmark = pytest.mark.distributed
 N, K, KILL = 9, 3, 5  # warmup is 5 steps in small_config
@@ -43,7 +43,7 @@ def _straight(rank, world, out_dir, data_path):
     losses = tr.fit(N)
     _dump(tr, out_dir, losses, "straight")
     tr.close()
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 def _killed(rank, world, out_dir, data_path):
@@ -62,7 +62,7 @@ def _resumed(rank, world, out_dir, data_path):
     losses = tr.fit(N)
     _dump(tr, out_dir, losses, "resumed")
     tr.close()
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 @pytest.mark.parametrize("world", [2, 3])
@@ -112,7 +112,7 @@ def _toy_roundtrip(rank, world, out_dir):
         assert torch.equal(p.to_local(), q.to_local()), n
         assert torch.equal(opt.state[p]["exp_avg"].to_local(), o2.state[q]["exp_avg"].to_local())
         assert torch.equal(opt.state[p]["step"], o2.state[q]["step"])
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 def test_zero_row_and_uneven_shards_round_trip(tmp_path):
@@ -151,7 +151,7 @@ def _fallback(rank, world, out_dir, data_path):
         assert "checksum mismatch" in why, why
     tr.close()
     tr2.close()
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 def test_one_rank_corrupt_all_ranks_fall_back_together(tmp_path, small_dataset):
