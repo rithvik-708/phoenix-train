@@ -93,10 +93,22 @@ class DataConfig:
 class CkptConfig:
     every: int = 0  # save every N steps; 0 = never
     keep: int = 3  # committed checkpoints to retain
+    mode: str = "async"  # "async": writer process (week 5); "sync": everything inline (week 3)
+    backpressure: str = "block"  # async, previous save still running: "block" or "skip"
+    dedup: str = "balanced"  # who writes replicated tensors: "balanced" (worst-fit) or "rank0"
+    commit_timeout_s: float = 600.0  # async: rank 0 gives up waiting for the other ranks
 
     def __post_init__(self) -> None:
         if self.every < 0 or self.keep < 1:
             raise ValueError(f"ckpt.every must be >= 0 and ckpt.keep >= 1, got {self}")
+        if self.mode not in ("async", "sync"):
+            raise ValueError(f"ckpt.mode must be 'async' or 'sync', got {self.mode!r}")
+        if self.backpressure not in ("block", "skip"):
+            raise ValueError(
+                f"ckpt.backpressure must be 'block' or 'skip', got {self.backpressure!r}"
+            )
+        if self.dedup not in ("balanced", "rank0"):
+            raise ValueError(f"ckpt.dedup must be 'balanced' or 'rank0', got {self.dedup!r}")
 
 
 # Fields that change where data lives, how it is fetched or how often state is saved, never what
@@ -105,7 +117,7 @@ class CkptConfig:
 # dataset_id (content hash) and refuses a different one.
 _HASH_EXCLUDE = {
     "data": {"path", "cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"},
-    "ckpt": {"every", "keep"},
+    "ckpt": {"every", "keep", "mode", "backpressure", "dedup", "commit_timeout_s"},
 }
 
 

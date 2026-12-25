@@ -20,9 +20,20 @@ from phoenix.data.prep import prep_synthetic
 from phoenix.data.shards import DatasetManifest
 
 
+def cpu_model() -> str:
+    """The CPU, for results files (not the hostname, which can identify a person)."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
 def bench(args: argparse.Namespace) -> dict:
     kw = dict(seq_len=args.seq_len, global_batch=args.global_batch, seed=0, block_shards=4)
-    res: dict = {"host": platform.node(), "python": platform.python_version(), **kw}
+    res: dict = {"cpu": cpu_model(), "python": platform.python_version(), **kw}
 
     ld = TokenLoader(args.data, **kw)
     n = ld.num_samples

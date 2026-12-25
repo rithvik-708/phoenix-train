@@ -5,8 +5,8 @@ save() = snapshot -> persist -> commit, all on the training thread:
   2. persist:  write rank{r}.bin.tmp, fsync, rename to rank{r}.bin, fsync the directory.
   3. commit:   rank 0 gathers each rank's chunk table and checksums, writes manifest.json
                atomically (tmp + fsync + rename + dir fsync), then LATEST, then retention.
-A checkpoint exists only if its manifest exists. snapshot and persist are separate functions so
-week 5 can move persist into a writer process without changing the format or the commit.
+A checkpoint exists only if its manifest exists. This is the baseline (ckpt.mode: sync); the
+default async path (phoenix/ckpt/async_ckpt.py) subclasses it, keeping the format and load().
 
 load() resolves the newest directory with a valid manifest by scanning, not by trusting LATEST
 (a crash between the manifest rename and the LATEST update leaves LATEST one save behind).
@@ -16,7 +16,6 @@ all-reduce, and if any rank failed they all fall back to the previous checkpoint
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
@@ -30,11 +29,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
+from phoenix.ckpt import commit as cm
 from phoenix.ckpt import format as fmt
 from phoenix.ckpt import reshard
 from phoenix.ckpt.state import (
-    SHARD0,
     TensorEntry,
+    assign_writers,
     model_entries,
     optim_entries,
     param_groups_json,
@@ -44,7 +44,7 @@ from phoenix.ckpt.state import (
     rng_state,
     set_rng_state,
 )
-from phoenix.data.shards import atomic_write_bytes, fsync_dir
+from phoenix.fsutil import fsync_dir
 
 # Named points where a test can inject a crash (fault=lambda p: os._exit(1) if p == ...).
 FAULT_POINTS = (
@@ -59,12 +59,14 @@ FAULT_POINTS = (
 @dataclass
 class SaveStats:
     step: int
-    path: Path
+    path: Path  # sync: the committed dir; async: the in-flight dir being written
     blocking_ms: float  # everything save() blocked the training loop for (sync: all of it)
     snapshot_ms: float
-    persist_ms: float
+    persist_ms: float  # async: not known when save() returns (0.0); see AsyncCheckpointer.poll
     commit_ms: float
     bytes_written: int  # by this rank
+    wait_ms: float = 0.0  # async: backpressure, waiting for the previous save to finish
+    skipped: bool = False  # async, backpressure="skip": the previous save was still running
 
 
 @dataclass
@@ -84,6 +86,7 @@ class _Snapshot:
     step: int
     entries: list[TensorEntry]
     host: list[torch.Tensor]  # host copies of the entries this rank writes, same order
+    rng: dict[str, Any]  # this rank's RNG state at the snapshot, not at persist
 
 
 def _default_log(msg: str) -> None:
@@ -99,6 +102,7 @@ class Checkpointer:
         world_size: int = 1,
         fault: Callable[[str], None] | None = None,
         log: Callable[[str], None] = _default_log,
+        balanced_dedup: bool = True,
     ):
         if keep < 1:
             raise ValueError("keep must be >= 1")
@@ -106,6 +110,7 @@ class Checkpointer:
         self.keep = keep
         self.rank = rank
         self.world_size = world_size
+        self.balanced_dedup = balanced_dedup
         self._fault = fault
         self._log_fn = log
 
@@ -159,18 +164,12 @@ class Checkpointer:
     ) -> SaveStats:
         t0 = time.perf_counter()
         snap = self.snapshot(step, model, opt)
+        full_state = self.json_state(step, model, opt, sched, state)
         t1 = time.perf_counter()
         step_dir = self.root / fmt.step_dir_name(step)
         self._prepare_dir(step_dir)
         record = self.persist(snap, step_dir)
         t2 = time.perf_counter()
-        _, extra_opt = optim_entries(model, opt, self.rank)
-        full_state = {
-            "step": step,
-            "optimizer": {"param_groups": param_groups_json(model, opt), "extra": extra_opt},
-            "scheduler": sched.state_dict() if sched is not None else None,
-            **(state or {}),
-        }
         self.commit(step_dir, record, full_state, config_hash)
         t3 = time.perf_counter()
         return SaveStats(
@@ -183,14 +182,34 @@ class Checkpointer:
             bytes_written=record["nbytes"],
         )
 
+    def entries(self, model: torch.nn.Module, opt: torch.optim.Optimizer) -> list[TensorEntry]:
+        """Every tensor in the checkpoint as this rank sees it, with its writer assigned."""
+        entries = model_entries(model, self.rank) + optim_entries(model, opt, self.rank)[0]
+        return assign_writers(entries, self.rank, self.world_size, self.balanced_dedup)
+
+    def json_state(
+        self,
+        step: int,
+        model: torch.nn.Module,
+        opt: torch.optim.Optimizer,
+        sched: Any,
+        state: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """The manifest's world-size-independent JSON state, as of now (call at the snapshot)."""
+        _, extra_opt = optim_entries(model, opt, self.rank)
+        return {
+            "step": step,
+            "optimizer": {"param_groups": param_groups_json(model, opt), "extra": extra_opt},
+            "scheduler": sched.state_dict() if sched is not None else None,
+            **(state or {}),
+        }
+
     def snapshot(self, step: int, model: torch.nn.Module, opt: torch.optim.Optimizer) -> _Snapshot:
         """Copy every local shard this rank writes to host memory. After this returns the
         training loop may mutate parameters and optimizer state again."""
-        entries = model_entries(model, self.rank)
-        opt_entries, _ = optim_entries(model, opt, self.rank)
-        entries += opt_entries
+        entries = self.entries(model, opt)
         host = [e.local.detach().to("cpu", copy=True).contiguous() for e in entries if e.write]
-        return _Snapshot(step, entries, host)
+        return _Snapshot(step, entries, host, rng_state())
 
     def _prepare_dir(self, step_dir: Path) -> None:
         """Clear a directory left at this step before anyone writes into it. An incomplete one
@@ -260,7 +279,7 @@ class Checkpointer:
             "nbytes": offset,
             "chunks": chunks,
             "meta": meta,
-            "rng": rng_state(),
+            "rng": snap.rng,
         }
 
     def commit(
@@ -273,78 +292,13 @@ class Checkpointer:
         records = self._gather(record)
         if self.rank == 0:
             self._point("before_manifest")
-            manifest = self._build_manifest(step_dir, records, state, config_hash)
-            blob = json.dumps(manifest, sort_keys=True, indent=1).encode()
-            atomic_write_bytes(step_dir / fmt.MANIFEST, blob)  # <- the commit point
+            manifest = cm.build_manifest(records, state, config_hash, self.world_size)
+            cm.write_manifest(step_dir, manifest)  # <- the commit point
             self._point("after_manifest")
-            atomic_write_bytes(self.root / fmt.LATEST, (step_dir.name + "\n").encode())
+            cm.update_latest(self.root, state["step"])
             self._point("after_latest")
-            self._retain(state["step"])
+            cm.retain(self.root, self.keep, state["step"], self._log)
         self._barrier()  # save() returns on every rank only once the checkpoint is committed
-
-    def _build_manifest(
-        self,
-        step_dir: Path,
-        records: list[dict[str, Any]],
-        state: dict[str, Any],
-        config_hash: str,
-    ) -> dict[str, Any]:
-        tensors: dict[str, dict[str, Any]] = {}
-        for rec in records:
-            for key, m in rec["meta"].items():
-                t = tensors.setdefault(key, {**m, "chunks": []})
-                if t["global_shape"] != m["global_shape"] or t["dtype"] != m["dtype"]:
-                    raise RuntimeError(f"ranks disagree about {key}: {t} vs {m}")
-                if key in rec["chunks"]:
-                    t["chunks"].append(rec["chunks"][key])
-        for key, t in tensors.items():
-            if t["placement"] == SHARD0:
-                rows = sum(c["local_shape"][0] for c in t["chunks"])
-                if len(t["chunks"]) != self.world_size or rows != t["global_shape"][0]:
-                    raise RuntimeError(f"{key}: chunks cover {rows} of {t['global_shape']} rows")
-            elif len(t["chunks"]) != 1:
-                raise RuntimeError(f"{key}: replicated tensor has {len(t['chunks'])} chunks")
-        return {
-            "format": fmt.FORMAT,
-            "version": fmt.VERSION,
-            "step": state["step"],
-            "world_size": self.world_size,
-            "mesh": {"shape": [self.world_size], "dims": ["dp_shard"]},
-            "config_hash": config_hash,
-            "created_unix": time.time(),
-            "tensors": tensors,
-            "ranks": [
-                {"rank": r["rank"], "file": r["file"], "nbytes": r["nbytes"], "rng": r["rng"]}
-                for r in records
-            ],
-            "state": state,
-        }
-
-    def _retain(self, just: int) -> None:
-        """Runs after `just` committed; never deletes it. Keeps `just` and the newest keep-1
-        committed checkpoints older than it. Removes, with a log line:
-          - step dirs newer than `just`: an abandoned timeline (resume from an older step, or
-            --resume none into a used root); left alone, a later auto-resume would pick them;
-          - incomplete step dirs (crash leftovers) and committed dirs moved aside by a re-save.
-        """
-        older_kept = 0
-        for d in sorted(self.root.iterdir(), key=lambda p: fmt.parse_step(p.name) or -1)[::-1]:
-            s = fmt.parse_step(d.name)
-            if d.name.startswith(fmt.REPLACED_PREFIX):
-                shutil.rmtree(d, ignore_errors=True)
-                continue
-            if s is None or s == just or not d.is_dir():
-                continue
-            committed = (d / fmt.MANIFEST).exists()
-            if s > just:
-                self._log(f"removing {d.name}: newer than {fmt.step_dir_name(just)} just saved")
-            elif not committed:
-                self._log(f"removing incomplete {d.name}")
-            elif older_kept < self.keep - 1:
-                older_kept += 1
-                continue
-            shutil.rmtree(d, ignore_errors=True)
-        fsync_dir(self.root)
 
     # ------------------------------------------------------------------ load
     def candidates(self) -> list[int]:

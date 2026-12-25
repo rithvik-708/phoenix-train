@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 
 from phoenix.data.order import samples_in_shard
+from phoenix.fsutil import atomic_write_bytes
 
 FORMAT = "phoenix-tokens"
 VERSION = 1
@@ -29,24 +30,6 @@ MANIFEST = "manifest.json"
 
 def token_dtype(vocab_size: int) -> np.dtype:
     return np.dtype(np.uint16) if vocab_size <= 1 << 16 else np.dtype(np.uint32)
-
-
-def fsync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    fsync_dir(path.parent)
 
 
 def sha256_file(path: Path, chunk: int = 1 << 22) -> str:

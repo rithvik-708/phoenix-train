@@ -36,6 +36,7 @@ def _killed(rank, world, out_dir, data_path):
     info = init_distributed(timeout_s=120)
     tr = Trainer(_cfg(data_path), info, ckpt_dir=f"{out_dir}/ckpt")
     tr.fit(KILL)
+    tr.wait_checkpoint()
     dist.barrier()
     os._exit(0)
 

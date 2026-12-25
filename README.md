@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml/badge.svg)](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml)
 
-> **Status: work in progress (week 4 of 8).** No performance claims yet. Every number in this README
+> **Status: work in progress (week 5 of 8).** No performance claims yet. Every number in this README
 > will be measured and linked to raw results in `results/`. The target claim is in [docs/SPEC.md](docs/SPEC.md) §0.
 
 ## What works today
@@ -27,7 +27,7 @@
   optimizer state (keyed by parameter name), scheduler, per-rank RNG, loader position and config
   hash. Load scans for the newest valid manifest and falls back past corrupt or incomplete ones.
   **Bitwise resume** is tested in fresh processes at W = 2 and 3: losses and every parameter and
-  optimizer tensor are identical to an uninterrupted run. Synchronous for now (async is week 5).
+  optimizer tensor are identical to an uninterrupted run.
 - **Load-time resharding** ([DESIGN.md §3](DESIGN.md#3-load-time-resharding-week-4)): a checkpoint
   saved at any W loads at any W′, including uneven and empty FSDP2 shards, by intersecting each
   rank's target rows with the saved chunks. Tested for all 16 (W, W′) in {1,2,3,4}²: every
@@ -36,7 +36,17 @@
   because reduction order depends on W: measured max |Δloss| 9.5e-7 over 6 resumed steps of the
   test config. Overlapping chunks are read whole to verify checksums, which costs up to W′× reads
   when loading a W=1 checkpoint ([§3.3](DESIGN.md#33-integrity-vs-ranged-reads-a-deliberate-deviation-from-spec-32)).
-- Per-step JSONL metrics: step, loss, grad_norm, lr, tokens/s, step time, MFU, `ckpt_blocking_ms`, `batch_hash`.
+- **Async checkpointing** ([DESIGN.md §4](DESIGN.md#4-async-checkpointing-week-5)): training blocks
+  only for a copy into a reused shared-memory staging buffer; a per-rank writer process (no torch
+  import, dies with its trainer) persists the file, and rank 0's writer commits by renaming an
+  in-flight directory into place. No collective per save. Measured on a laptop CPU (`tiny`,
+  W=2): the stall drops from ~355 ms (sync) to ~15 ms, with time-to-durable about the same (~350 ms).
+  **Crash consistency** is property-tested: 200 random writer kills (random bytes of the rank
+  file and every step of the commit) never yield a partial checkpoint, always load the newest
+  committed one, and the next save commits. The GPU path (side-stream copy into pinned memory)
+  is written but not yet run.
+- Per-step JSONL metrics: step, loss, grad_norm, lr, tokens/s, step time, MFU, `ckpt_blocking_ms`,
+  `ckpt_committed_step` / `ckpt_durable_ms` (async), `batch_hash`.
 
 ## Quickstart (CPU)
 
@@ -49,6 +59,7 @@ make data          # FineWeb-Edu, GPT-2 BPE, 500M tokens (long download; GPU con
 make bench-e6      # loader throughput, seek time, cache sweep
 make resume-demo   # SIGKILL a 2-rank run mid-training, resume, compare all steps bitwise
 make elastic-demo  # same, but kill at 4 ranks and resume on 2
+make bench-ckpt    # checkpoint stall: sync vs async, plan cache, writer cost, dedup balance
 make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 ```
 
@@ -60,7 +71,7 @@ make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 | 2 ✅ | Data prep + deterministic streaming loader with 2-integer resumable state |
 | 3 ✅ | Sync checkpointer: manifest, two-phase commit, RNG/loader state, **bitwise resume test** |
 | 4 ✅ | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
-| 5 | Async: pinned staging, side stream, writer process, plan cache, dedup |
+| 5 ✅ (CPU) | Async: staging buffer, writer process, plan cache, dedup, 200-kill crash test. The GPU side-stream path and nsys trace are still to run |
 | 6 | Fault tolerance, chaos harness, goodput accounting |
 | 7 | 4× A100 benchmarks against PyTorch DCP |
 | 8 | Write-up |

@@ -6,7 +6,7 @@ RUN_ID ?= tiny-w$(NPROC)
 export CUDA_VISIBLE_DEVICES :=
 export OMP_NUM_THREADS ?= 2
 
-.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo elastic-demo
+.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo elastic-demo bench-ckpt
 
 setup:
 	uv sync --frozen
@@ -70,3 +70,7 @@ spike:
 
 clean:
 	rm -rf runs .pytest_cache .mypy_cache .ruff_cache
+
+bench-ckpt: data-tiny
+	OMP_NUM_THREADS=1 uv run torchrun --standalone --nproc-per-node=2 bench/ckpt_async.py \
+		--config configs/tiny.yaml --root runs/bench-ckpt --out results/cpu-laptop/ckpt_async.json
