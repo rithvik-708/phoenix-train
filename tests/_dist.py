@@ -11,6 +11,7 @@ import torch
 import torch.multiprocessing as mp
 
 from phoenix.train.config import Config, from_dict
+from phoenix.train.trainer import exit_process
 
 # Small enough that a 3-rank test takes seconds on a laptop CPU.
 SMALL_MODEL = {
@@ -58,6 +59,7 @@ def _entry(rank: int, fn: Callable[..., None], world: int, port: int, args: tupl
     )
     torch.set_num_threads(1)
     fn(rank, world, *args)
+    exit_process(0)  # skip finalization: see exit_process. Exceptions still propagate above.
 
 
 def run_distributed(fn: Callable[..., None], world: int, *args: Any) -> None:

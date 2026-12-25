@@ -16,12 +16,13 @@ import dataclasses
 import math
 import os
 import random
+import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import numpy as np
 import torch
@@ -95,6 +96,32 @@ def init_distributed(timeout_s: float = 600.0) -> DistInfo:
         )
     mesh = init_device_mesh(device.type, (world,))
     return DistInfo(rank, world, local_rank, device, mesh)
+
+
+def shutdown_distributed() -> None:
+    """Line the ranks up, then destroy the process group.
+
+    This does not stop gloo's worker threads (see exit_process): FSDP/DTensor objects still hold
+    the group, and `shutdown()` on a gloo group doesn't join them.
+    """
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
+
+
+def exit_process(code: int = 0) -> NoReturn:
+    """Flush stdio and leave without running interpreter finalization.
+
+    Workaround for an exit-time abort in torch's gloo backend ("terminate called without an
+    active exception"). A `pt_gloo_runloop` worker can still be dropping its reference to a
+    finished FSDP all-gather when the main thread reaches finalization. Dropping the last
+    reference to a Python-owned tensor needs the GIL, which a non-main thread can't take during
+    finalization, so the thread is unwound inside a noexcept destructor. On a starved CPU this
+    hit ~1 in 6 W=3 runs. Call this only after every file is closed. See POSTMORTEM.md.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def mp_policy(precision: str) -> MixedPrecisionPolicy:
@@ -350,7 +377,8 @@ def main(argv: list[str] | None = None) -> None:
         res = trainer.resume(None if args.resume == "auto" else int(args.resume))
         if res is not None and info.rank == 0:
             print(
-                f"[phoenix] resumed from {res.path} (step {res.step}) in {res.load_ms:.0f} ms"
+                f"[phoenix] resumed from {res.path} (step {res.step}, saved at "
+                f"W={res.saved_world_size}, now W={info.world_size}) in {res.load_ms:.0f} ms"
                 + (f"; skipped {res.skipped}" if res.skipped else ""),
                 flush=True,
             )
@@ -363,8 +391,9 @@ def main(argv: list[str] | None = None) -> None:
         )
     trainer.fit(args.steps or cfg.train.total_steps)
     trainer.close()
-    dist.destroy_process_group()
+    shutdown_distributed()
 
 
 if __name__ == "__main__":
     main()
+    exit_process(0)  # see exit_process: avoids an exit-time gloo abort

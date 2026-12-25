@@ -132,3 +132,36 @@ data whose structure a tiny model can pick up quickly.
 
 **Fix.** Sparse seeded Markov chain over 512 active tokens, 4 successors each (entropy floor ln 4 ≈ 1.39).
 Same run: 9.07 → 1.78 in 50 steps.
+
+## 2026-12-25: gloo rank aborts at interpreter exit on CI
+
+**Symptom.** Both CI runs for PR #3 failed, each on a different W=3 test
+(`test_bitwise_resume_same_world_size[3]`, `test_elastic_resume_reads_identical_batches[2-3]`):
+`process N terminated with signal SIGABRT`, stderr `terminate called without an active exception`,
+after training had finished. Locally the tests passed 24/24.
+
+**Evidence.**
+- Pinning the tests to 2 cores (`taskset -c 0,1`) reproduces it: 3/8 runs of the two tests failed.
+- `main` (week 3, no resharding code) fails the same way under the same pinning (2/8), so the
+  race predates week 4. Week 3's CI passed by luck.
+- `PYTHONFAULTHANDLER` shows `<no Python frame>`: the abort happens during interpreter
+  finalization, after `destroy_process_group()` has returned.
+- A native backtrace (each rank under its own gdb, 21 attempts to catch one) shows the aborting
+  thread is gloo's worker `pt_gloo_runloop`:
+  `ProcessGroupGloo::runLoop` → `~AsyncAllgatherCoalescedWork` → `TensorImpl::decref_pyobject` →
+  `gil_scoped_acquire` → `take_gil` → `PyThread_exit_thread` → forced unwind → `std::terminate`.
+
+**Cause.** The worker marks an FSDP all-gather complete, which releases the main thread, and only
+then drops its own reference to the work. On a starved CPU the main thread can reach finalization
+in that gap. The work's output tensors are owned by Python, so dropping the last reference needs
+the GIL. During finalization CPython makes any non-main thread that asks for the GIL exit, and that
+unwinds a noexcept destructor, so the process aborts. `destroy_process_group()` doesn't prevent it:
+gloo's `shutdown()` doesn't join its workers, and FSDP/DTensor objects still hold the group.
+
+**What didn't work.** `dist.barrier()` before destroy: 0/30 aborts in one resume phase versus 4/30
+without, but 2 of the next 3 full-suite runs on 2 cores still aborted. It only shrank the window.
+
+**Fix (a workaround for torch behaviour).** `phoenix.train.trainer.exit_process()` flushes stdio
+and calls `os._exit`, skipping finalization. The test spawner (`tests/_dist.py`) calls it after
+each rank's function returns, and so does the trainer CLI after `main()`. A rank that raises
+still exits through the normal path and can still hit this abort, but then it is failing anyway.

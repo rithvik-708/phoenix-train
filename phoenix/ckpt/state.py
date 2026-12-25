@@ -40,7 +40,7 @@ class TensorEntry:
     write: bool  # does this rank write the chunk (False for replicas on rank > 0)
 
 
-def _rectangle(t: torch.Tensor, rank: int) -> tuple[torch.Tensor, list[int], list[int], str]:
+def rectangle(t: torch.Tensor, rank: int) -> tuple[torch.Tensor, list[int], list[int], str]:
     if isinstance(t, DTensor):
         if t.device_mesh.ndim != 1:
             raise NotImplementedError("only 1-D meshes (pure FSDP) are supported")
@@ -65,7 +65,7 @@ def _rectangle(t: torch.Tensor, rank: int) -> tuple[torch.Tensor, list[int], lis
 
 
 def _entry(key: str, t: torch.Tensor, rank: int) -> TensorEntry:
-    local, gshape, offs, placement = _rectangle(t, rank)
+    local, gshape, offs, placement = rectangle(t, rank)
     return TensorEntry(key, local, gshape, offs, placement, placement == SHARD0 or rank == 0)
 
 
@@ -158,3 +158,16 @@ def set_rng_state(s: dict[str, Any]) -> None:
     torch.set_rng_state(_unb64(s["torch"]))
     if "cuda" in s and torch.cuda.is_available():
         torch.cuda.set_rng_state_all([_unb64(x) for x in s["cuda"]])
+
+
+def reseed_rng(seed: int, step: int, rank: int) -> None:
+    """Used when a checkpoint is loaded at a different world size: per-rank RNG streams have no
+    meaningful mapping onto a different set of ranks, so each rank gets a fresh stream that is a
+    deterministic function of (seed, step, rank)."""
+    import hashlib
+
+    digest = hashlib.sha256(f"phoenix-rng:{seed}:{step}:{rank}".encode()).digest()
+    s = int.from_bytes(digest[:8], "little")
+    random.seed(s)
+    np.random.seed(s % 2**32)
+    torch.manual_seed(s % 2**63)

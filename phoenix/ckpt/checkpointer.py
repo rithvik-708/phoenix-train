@@ -28,16 +28,18 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor
 
 from phoenix.ckpt import format as fmt
+from phoenix.ckpt import reshard
 from phoenix.ckpt.state import (
-    REPLICATE,
     SHARD0,
     TensorEntry,
     model_entries,
     optim_entries,
-    param_fqns,
     param_groups_json,
+    rectangle,
+    reseed_rng,
     restore_param_groups,
     rng_state,
     set_rng_state,
@@ -72,6 +74,9 @@ class LoadResult:
     state: dict[str, Any]  # the manifest's JSON state section (loader, scheduler, ...)
     skipped: list[str] = field(default_factory=list)  # reasons newer checkpoints were rejected
     load_ms: float = 0.0
+    saved_world_size: int = 0
+    bytes_read: int = 0  # by this rank: every chunk overlapping a target, read whole to verify
+    bytes_needed: int = 0  # by this rank: the target rows alone
 
 
 @dataclass
@@ -355,11 +360,12 @@ class Checkpointer:
         config_hash: str | None = None,
         step: int | None = None,
     ) -> LoadResult | None:
-        """Load the newest usable checkpoint (or exactly `step`). Returns None if there is none.
+        """Load the newest usable checkpoint (or exactly `step`) at this world size, whatever
+        world size saved it. Returns None if there is none.
 
-        Corrupt or incomplete checkpoints are skipped with a logged reason. A checkpoint from a
-        different world size or config is an error, not a fallback: falling back would silently
-        resume from older state.
+        Corrupt or incomplete checkpoints are skipped with a logged reason. A checkpoint for a
+        different config or model structure is an error, not a fallback: falling back would
+        silently resume from older state.
         """
         t0 = time.perf_counter()
         steps = self.candidates()
@@ -372,19 +378,21 @@ class Checkpointer:
             step_dir = self.root / fmt.step_dir_name(s)
             manifest: dict[str, Any] | None = None
             tensors: dict[str, torch.Tensor] = {}
+            io = {"read": 0, "needed": 0}
             reason = ""
-            # Any failure to read becomes a fallback reason on this rank, never an exception
-            # that would leave the other ranks waiting in the all_reduce below. Only the
-            # compatibility check raises: it depends on the manifest alone, so every rank
-            # raises together.
+            # Any failure to *read* becomes a fallback reason on this rank, never an exception
+            # that would leave the other ranks waiting in the all_reduce below. Compatibility
+            # and target planning raise: they depend only on the manifest and the model
+            # structure, which every rank shares, so every rank raises together.
             try:
                 manifest = fmt.read_manifest(step_dir)
             except Exception as e:
                 reason = f"{type(e).__name__}: {e}"
             if manifest is not None:
                 self._check_compatible(manifest, config_hash)
+                targets = self._targets(manifest, model)
                 try:
-                    tensors = self._read_rank(step_dir, manifest)
+                    tensors = self._read_rank(step_dir, manifest, targets, io)
                 except Exception as e:
                     reason = f"{type(e).__name__}: {e}"
             if not self._all_ok(not reason):
@@ -401,58 +409,112 @@ class Checkpointer:
                 state=manifest["state"],
                 skipped=skipped,
                 load_ms=(time.perf_counter() - t0) * 1e3,
+                saved_world_size=manifest["world_size"],
+                bytes_read=io["read"],
+                bytes_needed=io["needed"],
             )
         if skipped:
             self._log(f"no usable checkpoint in {self.root}; skipped {len(skipped)}")
         return None
 
     def _check_compatible(self, m: dict[str, Any], config_hash: str | None) -> None:
-        if m["world_size"] != self.world_size:
-            raise ValueError(
-                f"checkpoint was saved at world size {m['world_size']}, running at "
-                f"{self.world_size}: resharding on load lands in week 4"
-            )
         if config_hash is not None and m["config_hash"] != config_hash:
             raise ValueError(
                 f"config hash {config_hash[:12]} != checkpoint {m['config_hash'][:12]}: "
                 "resuming a different model/optimizer/data config"
             )
+        if m["world_size"] != self.world_size and self.rank == 0:
+            self._log(
+                f"resharding step {m['step']}: saved at W={m['world_size']}, "
+                f"loading at W={self.world_size}"
+            )
 
-    def _read_rank(self, step_dir: Path, m: dict[str, Any]) -> dict[str, torch.Tensor]:
-        """Read and verify every chunk this rank needs. Touches no live state."""
+    def _targets(
+        self, m: dict[str, Any], model: torch.nn.Module
+    ) -> dict[str, tuple[int, list[int]]]:
+        """For every saved tensor, this rank's target (first global row, local shape).
+
+        Model tensors take the live tensor's rectangle. Optimizer state with its parameter's
+        global shape is sharded like the parameter (how FSDP2 + AdamW lay out exp_avg and
+        exp_avg_sq); anything else (AdamW's scalar `step`) is loaded whole on every rank.
+        """
+        live = {e.key: e for e in model_entries(model, self.rank)}
+        saved_model = {k for k in m["tensors"] if k.startswith("model/")}
+        if saved_model != set(live):
+            missing, extra = set(live) - saved_model, saved_model - set(live)
+            raise ValueError(f"model/checkpoint mismatch: missing {missing}, unexpected {extra}")
+        params = dict(model.named_parameters())
+        out: dict[str, tuple[int, list[int]]] = {}
+        for key, t in m["tensors"].items():
+            gshape = list(t["global_shape"])
+            if key.startswith("model/"):
+                e = live[key]
+                if gshape != e.global_shape:
+                    raise ValueError(f"{key}: saved global shape {gshape} != live {e.global_shape}")
+                if t["dtype"] != fmt.dtype_name(e.local.dtype):
+                    raise ValueError(f"{key}: saved dtype {t['dtype']} != live {e.local.dtype}")
+                out[key] = (e.global_offsets[0] if gshape else 0, list(e.local.shape))
+                continue
+            if not key.startswith("optim/"):
+                raise ValueError(f"unknown checkpoint key {key}")
+            name = key[len("optim/") :].rsplit("/", 1)[0]
+            if name not in params:
+                raise ValueError(f"checkpoint optimizer state for unknown parameter {name}")
+            p = params[name]
+            if gshape and gshape == list(p.shape):
+                local, _, offs, _ = rectangle(p, self.rank)
+                out[key] = (offs[0], list(local.shape))
+            else:
+                out[key] = (0, gshape)
+        return out
+
+    def _read_rank(
+        self,
+        step_dir: Path,
+        m: dict[str, Any],
+        targets: dict[str, tuple[int, list[int]]],
+        io: dict[str, int],
+    ) -> dict[str, torch.Tensor]:
+        """Fill every target from the saved chunks that overlap it. Each overlapping chunk is
+        read whole and checksummed before any of its rows are used. Touches no live state."""
         out: dict[str, torch.Tensor] = {}
-        handles: dict[str, Any] = {}
+        fds: dict[str, int] = {}
+
+        def read_chunk(c: dict[str, Any], key: str) -> bytes:
+            name = c["file"]
+            if name not in fds:
+                try:
+                    fds[name] = os.open(step_dir / name, os.O_RDONLY)
+                except FileNotFoundError:
+                    raise fmt.CheckpointError(f"{step_dir.name}/{name} missing") from None
+            data = os.pread(fds[name], c["nbytes"], c["byte_offset"])
+            if len(data) != c["nbytes"]:
+                raise fmt.CheckpointError(f"{step_dir.name}/{name}: short read at {key}")
+            if fmt.checksum(data) != c["checksum"]:
+                raise fmt.CheckpointError(f"{step_dir.name}/{name}: checksum mismatch at {key}")
+            io["read"] += len(data)
+            return data
+
         try:
             for key, t in m["tensors"].items():
-                if t["placement"] == SHARD0:
-                    mine = [c for c in t["chunks"] if c["rank"] == self.rank]
-                elif t["placement"] == REPLICATE:
-                    mine = t["chunks"]
-                else:
-                    raise fmt.CheckpointError(f"{key}: unknown placement {t['placement']}")
-                if len(mine) != 1:
-                    raise fmt.CheckpointError(f"{key}: no chunk for rank {self.rank}")
-                c = mine[0]
-                if c["file"] not in handles:
-                    try:
-                        handles[c["file"]] = open(step_dir / c["file"], "rb")  # noqa: SIM115
-                    except FileNotFoundError:
-                        raise fmt.CheckpointError(f"{step_dir.name}/{c['file']} missing") from None
-                f = handles[c["file"]]
-                f.seek(c["byte_offset"])
-                data = f.read(c["nbytes"])
-                if len(data) != c["nbytes"]:
-                    raise fmt.CheckpointError(f"{step_dir.name}/{c['file']}: short read at {key}")
-                if fmt.checksum(data) != c["checksum"]:
-                    raise fmt.CheckpointError(
-                        f"{step_dir.name}/{c['file']}: checksum mismatch at {key}"
-                    )
-                out[key] = fmt.tensor_from_bytes(
-                    data, fmt.dtype_from_name(t["dtype"]), c["local_shape"]
-                )
+                dtype = fmt.dtype_from_name(t["dtype"])
+                start, shape = targets[key]
+                chunks = reshard.sorted_chunks(key, t)
+                if not t["global_shape"]:
+                    out[key] = fmt.tensor_from_bytes(read_chunk(chunks[0], key), dtype, [])
+                    io["needed"] += dtype.itemsize
+                    continue
+                dst = torch.empty(shape, dtype=dtype)
+                rb = reshard.row_bytes(t)
+                io["needed"] += shape[0] * rb
+                for op in reshard.plan(chunks, start, shape[0]):
+                    c = chunks[op.chunk]
+                    src = fmt.tensor_from_bytes(read_chunk(c, key), dtype, c["local_shape"])
+                    dst[op.dst_row : op.dst_row + op.rows] = src[op.src_row : op.src_row + op.rows]
+                out[key] = dst
         finally:
-            for f in handles.values():
-                f.close()
+            for fd in fds.values():
+                os.close(fd)
         return out
 
     @torch.no_grad()
@@ -464,17 +526,11 @@ class Checkpointer:
         opt: torch.optim.Optimizer,
         sched: Any,
     ) -> None:
+        """Copy verified tensors into live state. Everything that could fail on one rank only
+        was checked before the ranks agreed to load."""
         params = dict(model.named_parameters())
-        live_model = {e.key: e for e in model_entries(model, self.rank)}
-        saved_model = {k for k in m["tensors"] if k.startswith("model/")}
-        if saved_model != set(live_model):
-            missing, extra = set(live_model) - saved_model, saved_model - set(live_model)
-            raise ValueError(f"model/checkpoint mismatch: missing {missing}, unexpected {extra}")
-        for key, e in live_model.items():
-            src = tensors[key]
-            if list(src.shape) != list(e.local.shape):
-                raise ValueError(f"{key}: checkpoint shard {list(src.shape)} != {e.local.shape}")
-            e.local.copy_(src.to(e.local.device))
+        for e in model_entries(model, self.rank):
+            e.local.copy_(tensors[e.key].to(e.local.device))
 
         # Optimizer state is rebuilt from the checkpoint, never merged into what was there.
         opt.state.clear()
@@ -482,27 +538,31 @@ class Checkpointer:
             if not key.startswith("optim/"):
                 continue
             name, skey = key[len("optim/") :].rsplit("/", 1)
-            if name not in params:
-                raise ValueError(f"checkpoint optimizer state for unknown parameter {name}")
             p = params[name]
             src = tensors[key]
-            dtype = fmt.dtype_from_name(t["dtype"])
-            if t["placement"] == SHARD0:
-                if list(t["global_shape"]) != list(p.shape):
-                    raise ValueError(f"{key}: global shape {t['global_shape']} != {list(p.shape)}")
-                live = torch.zeros_like(p, dtype=dtype)  # same DTensor sharding as the param
-                local = live.to_local() if hasattr(live, "to_local") else live
+            if t["global_shape"] and list(t["global_shape"]) == list(p.shape):
+                # Same layout as the parameter: a DTensor with its sharding at this W.
+                live = torch.zeros_like(p, dtype=src.dtype)
+                local = live.to_local() if isinstance(live, DTensor) else live
                 local.copy_(src.to(local.device))
             else:
                 # Replicated state (AdamW's scalar `step`) stays where the optimizer keeps it:
                 # on CPU unless capturable/fused, which we do not use.
                 live = src.clone()
             opt.state[p][skey] = live
-        fqn_to_p = {fqn: params[fqn] for fqn in param_fqns(model).values()}
         for name, kv in m["state"]["optimizer"].get("extra", {}).items():
-            opt.state[fqn_to_p[name]].update(kv)
+            opt.state[params[name]].update(kv)
         restore_param_groups(model, opt, m["state"]["optimizer"]["param_groups"])
         if sched is not None and m["state"].get("scheduler") is not None:
             sched.load_state_dict(m["state"]["scheduler"])
-        (mine,) = [r for r in m["ranks"] if r["rank"] == self.rank]
-        set_rng_state(mine["rng"])
+        if m["world_size"] == self.world_size:
+            (mine,) = [r for r in m["ranks"] if r["rank"] == self.rank]
+            set_rng_state(mine["rng"])
+        else:
+            seed = int(m["state"].get("config", {}).get("train", {}).get("seed", 0))
+            reseed_rng(seed, m["step"], self.rank)
+            if self.rank == 0:
+                self._log(
+                    f"RNG reseeded from (seed={seed}, step={m['step']}, rank): per-rank "
+                    f"streams do not map from W={m['world_size']} to W={self.world_size}"
+                )

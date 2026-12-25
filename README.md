@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml/badge.svg)](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml)
 
-> **Status: work in progress (week 3 of 8).** No performance claims yet. Every number in this README
+> **Status: work in progress (week 4 of 8).** No performance claims yet. Every number in this README
 > will be measured and linked to raw results in `results/`. The target claim is in [docs/SPEC.md](docs/SPEC.md) §0.
 
 ## What works today
@@ -28,6 +28,14 @@
   hash. Load scans for the newest valid manifest and falls back past corrupt or incomplete ones.
   **Bitwise resume** is tested in fresh processes at W = 2 and 3: losses and every parameter and
   optimizer tensor are identical to an uninterrupted run. Synchronous for now (async is week 5).
+- **Load-time resharding** ([DESIGN.md §3](DESIGN.md#3-load-time-resharding-week-4)): a checkpoint
+  saved at any W loads at any W′, including uneven and empty FSDP2 shards, by intersecting each
+  rank's target rows with the saved chunks. Tested for all 16 (W, W′) in {1,2,3,4}²: every
+  reconstructed parameter and optimizer tensor is exactly equal to the original. Elastic resume
+  (4 → 2, 2 → 3) reads identical batches (100% `batch_hash` match). Losses aren't bitwise equal,
+  because reduction order depends on W: measured max |Δloss| 9.5e-7 over 6 resumed steps of the
+  test config. Overlapping chunks are read whole to verify checksums, which costs up to W′× reads
+  when loading a W=1 checkpoint ([§3.3](DESIGN.md#33-integrity-vs-ranged-reads-a-deliberate-deviation-from-spec-32)).
 - Per-step JSONL metrics: step, loss, grad_norm, lr, tokens/s, step time, MFU, `ckpt_blocking_ms`, `batch_hash`.
 
 ## Quickstart (CPU)
@@ -40,6 +48,7 @@ make train-tiny    # 2 gloo ranks, 50 steps -> runs/tiny-w2/metrics.jsonl
 make data          # FineWeb-Edu, GPT-2 BPE, 500M tokens (long download; GPU configs use it)
 make bench-e6      # loader throughput, seek time, cache sweep
 make resume-demo   # SIGKILL a 2-rank run mid-training, resume, compare all steps bitwise
+make elastic-demo  # same, but kill at 4 ranks and resume on 2
 make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 ```
 
@@ -50,7 +59,7 @@ make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 | 1 ✅ | Trainer (`tiny`, FSDP2 on gloo), JSONL metrics, CI skeleton |
 | 2 ✅ | Data prep + deterministic streaming loader with 2-integer resumable state |
 | 3 ✅ | Sync checkpointer: manifest, two-phase commit, RNG/loader state, **bitwise resume test** |
-| 4 | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
+| 4 ✅ | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
 | 5 | Async: pinned staging, side stream, writer process, plan cache, dedup |
 | 6 | Fault tolerance, chaos harness, goodput accounting |
 | 7 | 4× A100 benchmarks against PyTorch DCP |

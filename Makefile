@@ -6,7 +6,7 @@ RUN_ID ?= tiny-w$(NPROC)
 export CUDA_VISIBLE_DEVICES :=
 export OMP_NUM_THREADS ?= 2
 
-.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo
+.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo elastic-demo
 
 setup:
 	uv sync --frozen
@@ -61,6 +61,9 @@ train-tiny: data-tiny
 
 resume-demo: data-tiny
 	scripts/resume_demo.sh
+
+elastic-demo: data-tiny
+	scripts/resume_demo.sh 30 25 10 4 2
 
 spike:
 	OMP_NUM_THREADS=1 uv run python scripts/spike_fsdp2_cpu.py
