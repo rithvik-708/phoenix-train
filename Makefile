@@ -6,7 +6,7 @@ RUN_ID ?= tiny-w$(NPROC)
 export CUDA_VISIBLE_DEVICES :=
 export OMP_NUM_THREADS ?= 2
 
-.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo elastic-demo bench-ckpt
+.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo elastic-demo bench-ckpt chaos-smoke chaos
 
 setup:
 	uv sync --frozen
@@ -28,7 +28,7 @@ fmt:
 	uv run ruff check --fix .
 
 typecheck:
-	uv run mypy phoenix/train phoenix/ckpt phoenix/data
+	uv run mypy phoenix/train phoenix/ckpt phoenix/data phoenix/ft phoenix/chaos
 
 check: lint typecheck test
 
@@ -74,3 +74,18 @@ clean:
 bench-ckpt: data-tiny
 	OMP_NUM_THREADS=1 uv run torchrun --standalone --nproc-per-node=2 bench/ckpt_async.py \
 		--config configs/tiny.yaml --root runs/bench-ckpt --out results/cpu-laptop/ckpt_async.json
+
+# Fault tolerance (week 6). Each fault kind once, 25 s apart, W=2 (min 1): a few minutes.
+chaos-smoke: data-tiny
+	OMP_NUM_THREADS=1 uv run python -m phoenix.chaos.run --config configs/tiny.yaml \
+		--nproc 2 --min-nproc 1 --steps 150 --ckpt-every 5 --hang-timeout-s 6 \
+		--fixed-gap-s 25 --start-s 15 --faults all --out runs/chaos-smoke
+
+# 30 minutes of Poisson faults (MTBF 150 s) on W=3 (min 2), then train to the end. W=3, not 4,
+# to stay near 2 GB of RAM on a 16 GB laptop (POSTMORTEM: OOM).
+CHAOS_STEPS ?= 1600
+chaos: data-tiny
+	OMP_NUM_THREADS=1 uv run python -m phoenix.chaos.run --config configs/tiny.yaml \
+		--nproc 3 --min-nproc 2 --steps $(CHAOS_STEPS) --ckpt-every 20 --hang-timeout-s 10 \
+		--duration-s 1800 --mtbf-s 150 --seed 0 --out runs/chaos \
+		--report results/cpu-laptop/chaos_30min.json

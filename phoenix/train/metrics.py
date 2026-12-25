@@ -43,6 +43,8 @@ class JsonlLogger:
         "ckpt_committed_step",
         "ckpt_durable_ms",
         "batch_hash",
+        "t",  # unix time at the end of the step (goodput accounting lines runs up by it)
+        "attempt",  # which launch computed it (phoenix.ft.events.attempt_id)
     )
 
     def __init__(self, path: str | Path | None, enabled: bool) -> None:

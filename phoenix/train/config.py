@@ -111,6 +111,22 @@ class CkptConfig:
             raise ValueError(f"ckpt.dedup must be 'balanced' or 'rank0', got {self.dedup!r}")
 
 
+@dataclass(frozen=True)
+class FtConfig:
+    # Every rank bumps a heartbeat key in the rendezvous TCPStore each step; a watchdog thread
+    # on every rank aborts the attempt if any rank has been silent this long. 0 disables it.
+    # Must exceed the slowest step plus a blocking save; it only arms once every rank has
+    # beaten, so startup and checkpoint loading don't count.
+    hang_timeout_s: float = 300.0
+    watchdog_interval_s: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.hang_timeout_s < 0 or self.watchdog_interval_s <= 0:
+            raise ValueError(f"ft timeouts must be positive, got {self}")
+        if self.hang_timeout_s and self.hang_timeout_s < 2 * self.watchdog_interval_s:
+            raise ValueError("ft.hang_timeout_s must be at least 2 x ft.watchdog_interval_s")
+
+
 # Fields that change where data lives, how it is fetched or how often state is saved, never what
 # is computed: not part of config_hash, so a resumed run may move its dataset or cache or change
 # its checkpoint cadence. Which dataset is checked separately: the loader state carries its
@@ -118,6 +134,7 @@ class CkptConfig:
 _HASH_EXCLUDE = {
     "data": {"path", "cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"},
     "ckpt": {"every", "keep", "mode", "backpressure", "dedup", "commit_timeout_s"},
+    "ft": {"hang_timeout_s", "watchdog_interval_s"},
 }
 
 
@@ -128,6 +145,7 @@ class Config:
     train: TrainConfig = field(default_factory=TrainConfig)
     data: DataConfig = field(default_factory=DataConfig)
     ckpt: CkptConfig = field(default_factory=CkptConfig)
+    ft: FtConfig = field(default_factory=FtConfig)
 
     def __post_init__(self) -> None:
         if self.train.seq_len > self.model.max_seq_len:
@@ -167,6 +185,7 @@ def from_dict(raw: dict[str, Any], **train_overrides: Any) -> Config:
         train=_build(TrainConfig, train_raw),
         data=_build(DataConfig, raw.get("data")),
         ckpt=_build(CkptConfig, raw.get("ckpt")),
+        ft=_build(FtConfig, raw.get("ft")),
     )
 
 

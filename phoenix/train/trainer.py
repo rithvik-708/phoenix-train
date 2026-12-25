@@ -35,9 +35,13 @@ from phoenix.ckpt.async_ckpt import AsyncCheckpointer
 from phoenix.ckpt.checkpointer import Checkpointer, LoadResult, SaveStats
 from phoenix.data.loader import TokenLoader
 from phoenix.data.shards import DatasetManifest
+from phoenix.ft import events
+from phoenix.ft.heartbeat import EXIT_HANG, Heartbeat, Watchdog, kill_local
 from phoenix.train.config import Config, load_config
 from phoenix.train.metrics import JsonlLogger, mfu, peak_flops_for
 from phoenix.train.model import Transformer, param_count
+
+_T_IMPORTED = time.time()  # restart breakdown: everything before this is spawn + imports
 
 # ----------------------------------------------------------------------------- setup helpers
 
@@ -220,9 +224,15 @@ class Trainer:
         ckpt_dir: str | Path | None = None,
         ckpt_fault: Any = None,
         writer_fault: Any = None,
+        events_path: str | Path | None = None,
     ):
         self.cfg = cfg
         self.info = info
+        self.attempt = events.attempt_id()
+        # Rank 0 writes the run's events; any rank's watchdog may write its hang report.
+        self.events_path = events_path
+        self._heartbeat: Heartbeat | None = None
+        self._watchdog: Watchdog | None = None
         set_determinism(cfg.train.deterministic)
         seed_everything(cfg.train.seed)
         self.model = build_model(cfg, info)
@@ -232,6 +242,7 @@ class Trainer:
         self.check_vocab(cfg, self.data.manifest)
         self.grad_accum = cfg.train.grad_accum(info.world_size)
         self.step = 0
+        self.seek_ms = 0.0  # data-loader seek on the last resume
         self.logger = JsonlLogger(metrics_path, enabled=info.rank == 0)
         dev_name = torch.cuda.get_device_name(info.device) if info.device.type == "cuda" else None
         self.peak = peak_flops_for(dev_name)
@@ -259,6 +270,97 @@ class Trainer:
                     fault=ckpt_fault,
                     balanced_dedup=c.dedup == "balanced",
                 )
+
+    # ------------------------------------------------------------------ fault tolerance
+    def event(self, name: str, **fields: Any) -> None:
+        if self.info.rank == 0:
+            events.emit(self.events_path, "rank0", name, attempt=self.attempt, **fields)
+
+    def start_watchdog(self) -> None:
+        """Heartbeat every step, watchdog on every rank (phoenix.ft.heartbeat). Needs the
+        rendezvous store (MASTER_ADDR/MASTER_PORT); off at W=1 or ft.hang_timeout_s=0."""
+        ft = self.cfg.ft
+        if self.info.world_size == 1 or not ft.hang_timeout_s or self._watchdog is not None:
+            return
+
+        def client() -> Any:  # one connection per thread: the main one beats, the watchdog reads
+            return dist.TCPStore(
+                os.environ["MASTER_ADDR"],
+                int(os.environ["MASTER_PORT"]),
+                is_master=False,
+                timeout=timedelta(seconds=max(2.0, ft.watchdog_interval_s * 2)),
+            )
+
+        ns = f"phoenix/{self.attempt}"
+        self._heartbeat = Heartbeat(client(), ns, self.info.rank)
+        self._heartbeat.beat(self.step)
+        self._watchdog = Watchdog(
+            client(),
+            ns,
+            self.info.rank,
+            self.info.world_size,
+            ft.hang_timeout_s,
+            ft.watchdog_interval_s,
+            on_hang=self._on_hang,
+        )
+        self._watchdog.start()
+
+    def stop_watchdog(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.stop()
+            self._watchdog = None
+        self._heartbeat = None
+
+    def _on_hang(self, silent: list[int], info: dict[int, dict[str, Any]]) -> None:
+        # Report first, kill second: every healthy rank's watchdog fires within the same poll
+        # interval, and each kills the others' processes. Killing first loses the reports
+        # (seen in a W=3 chaos run: three SIGKILLs, no hang_detected).
+        events.emit(
+            self.events_path,
+            f"rank{self.info.rank}",
+            "hang_detected",
+            attempt=self.attempt,
+            silent=silent,
+            steps={r: i.get("step") for r, i in info.items()},
+            timeout_s=self.cfg.ft.hang_timeout_s,
+        )
+        print(
+            f"[phoenix rank{self.info.rank}] watchdog: ranks {silent} silent for more than "
+            f"{self.cfg.ft.hang_timeout_s:.0f}s; killing them and exiting",
+            file=sys.stderr,
+            flush=True,
+        )
+        kill_local(silent, info, self.info.rank)
+        exit_process(EXIT_HANG)
+
+    def _ckpt_results(self, stats: SaveStats | None) -> tuple[int, float] | None:
+        """Turn this step's save outcomes into events (rank 0) and stderr alerts. Returns the
+        newest (step, time-to-durable ms) committed by an async save, if any."""
+        committed = None
+        if stats is not None and stats.failed:
+            self.event("ckpt_failed", step=stats.step, mode="sync", reason=stats.failed)
+        elif stats is not None and self.cfg.ckpt.mode == "sync" and not stats.skipped:
+            self.event("ckpt_committed", step=stats.step, blocking_ms=stats.blocking_ms)
+        if isinstance(self.ckpt, AsyncCheckpointer):
+            self.ckpt.poll()
+            for r in self.ckpt.take_finished():
+                if r["status"] == "committed":
+                    committed = (r["step"], r["durable_ms"])
+                    self.event("ckpt_committed", step=r["step"], durable_ms=r["durable_ms"])
+                elif r["status"] != "written":
+                    # Every rank reports its own failure: a non-zero rank's writer error is
+                    # otherwise visible only as rank 0's "abandoned".
+                    events.emit(
+                        self.events_path,
+                        f"rank{self.info.rank}",
+                        "ckpt_failed",
+                        attempt=self.attempt,
+                        step=r.get("step"),
+                        mode="async",
+                        status=r["status"],
+                        reason=r.get("error", ""),
+                    )
+        return committed
 
     # ------------------------------------------------------------------ checkpointing
     def save_checkpoint(self) -> SaveStats:
@@ -290,7 +392,9 @@ class Trainer:
             self.model, self.opt, self.sched, config_hash=self.cfg.config_hash(), step=step
         )
         if res is not None:
+            t0 = time.perf_counter()
             self.data.load_state_dict(res.state["loader"])
+            self.seek_ms = (time.perf_counter() - t0) * 1e3
             self.step = res.step
         return res
 
@@ -338,6 +442,7 @@ class Trainer:
         tokens_per_step = self.cfg.train.global_batch_seqs * self.cfg.train.seq_len
         every = self.cfg.ckpt.every if self.ckpt is not None else 0
         committed: tuple[int, float] | None = None
+        self.start_watchdog()
         while self.step < until_step:
             lr = self.sched.get_last_lr()[0]
             t0 = time.perf_counter()
@@ -348,13 +453,13 @@ class Trainer:
             tps = tokens_per_step / dt
             losses.append(res.loss)
             ckpt_ms = None
+            stats = None
             if every and self.step % every == 0:
-                ckpt_ms = self.save_checkpoint().blocking_ms
-            if isinstance(self.ckpt, AsyncCheckpointer):
-                self.ckpt.poll()
-                for r in self.ckpt.take_finished():
-                    if r["status"] == "committed":
-                        committed = (r["step"], r["durable_ms"])
+                stats = self.save_checkpoint()
+                ckpt_ms = stats.blocking_ms
+            committed = self._ckpt_results(stats) or committed
+            if self._heartbeat is not None:
+                self._heartbeat.beat(self.step)
             if self.step % self.cfg.train.log_every == 0:
                 self.logger.log(
                     {
@@ -371,31 +476,48 @@ class Trainer:
                         "ckpt_committed_step": committed[0] if committed else None,
                         "ckpt_durable_ms": committed[1] if committed else None,
                         "batch_hash": res.batch_hash,
+                        "t": time.time(),
+                        "attempt": self.attempt,
                     }
                 )
                 committed = None
             if self.info.rank == 0 and self.step % 10 == 0:
                 print(f"step {self.step:5d} loss {res.loss:.4f} tok/s {tps:,.0f}", flush=True)
+        self.stop_watchdog()  # close() may wait out a long final save; that is not a hang
         return losses
 
     def close(self) -> None:
         """Finish an in-flight checkpoint and stop its writer, then close the logs. Call before
         exit_process(): os._exit skips every other cleanup."""
+        self.stop_watchdog()
         if isinstance(self.ckpt, AsyncCheckpointer):
             self.ckpt.close()
+            self._ckpt_results(None)  # the final save, committed inside close()
         self.logger.close()
         self.data.close()
 
 
+def _write_pidfile(rank: int) -> None:
+    """For the chaos injector: which pid is rank r in the current attempt."""
+    d = os.environ.get(events.PIDDIR_ENV)
+    if d:
+        Path(d).mkdir(parents=True, exist_ok=True)
+        tmp = Path(d) / f".rank{rank}.pid.tmp"
+        tmp.write_text(f"{os.getpid()} {events.attempt_id()}\n")
+        os.replace(tmp, Path(d) / f"rank{rank}.pid")
+
+
 def main(argv: list[str] | None = None) -> None:
+    t_main = time.time()
     ap = argparse.ArgumentParser(description="phoenix-train FSDP2 trainer")
     ap.add_argument("--config", required=True)
     ap.add_argument("--steps", type=int, default=None, help="default: train.total_steps")
     ap.add_argument("--out", default="runs/latest")
-    ap.add_argument("--timeout-s", type=float, default=600.0)
+    ap.add_argument("--timeout-s", type=float, default=600.0, help="process-group timeout")
     ap.add_argument("--ckpt-dir", default=None, help="default: <out>/ckpt")
     ap.add_argument("--ckpt-every", type=int, default=None, help="override ckpt.every")
     ap.add_argument("--ckpt-mode", choices=("async", "sync"), default=None, help="ckpt.mode")
+    ap.add_argument("--hang-timeout-s", type=float, default=None, help="ft.hang_timeout_s")
     ap.add_argument(
         "--resume",
         default="auto",
@@ -408,28 +530,74 @@ def main(argv: list[str] | None = None) -> None:
         cfg = dataclasses.replace(cfg, ckpt=dataclasses.replace(cfg.ckpt, every=args.ckpt_every))
     if args.ckpt_mode is not None:
         cfg = dataclasses.replace(cfg, ckpt=dataclasses.replace(cfg.ckpt, mode=args.ckpt_mode))
-    info = init_distributed(args.timeout_s)
+    if args.hang_timeout_s is not None:
+        cfg = dataclasses.replace(
+            cfg, ft=dataclasses.replace(cfg.ft, hang_timeout_s=args.hang_timeout_s)
+        )
     out = Path(args.out)
+    events_path = os.environ.get(events.EVENTS_ENV) or str(out / "events.jsonl")
+    _write_pidfile(int(os.environ.get("RANK", 0)))
+    t0 = time.time()
+    info = init_distributed(args.timeout_s)
+    t_init = time.time()
     ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else out / "ckpt"
-    trainer = Trainer(cfg, info, metrics_path=out / "metrics.jsonl", ckpt_dir=ckpt_dir)
+    trainer = Trainer(
+        cfg, info, metrics_path=out / "metrics.jsonl", ckpt_dir=ckpt_dir, events_path=events_path
+    )
+    t_build = time.time()
+    res = None
+    seek_ms = 0.0
     if args.resume != "none":
         res = trainer.resume(None if args.resume == "auto" else int(args.resume))
-        if res is not None and info.rank == 0:
-            print(
-                f"[phoenix] resumed from {res.path} (step {res.step}, saved at "
-                f"W={res.saved_world_size}, now W={info.world_size}) in {res.load_ms:.0f} ms"
-                + (f"; skipped {res.skipped}" if res.skipped else ""),
-                flush=True,
-            )
+        if res is not None:
+            seek_ms = trainer.seek_ms
+            if info.rank == 0:
+                print(
+                    f"[phoenix] resumed from {res.path} (step {res.step}, saved at "
+                    f"W={res.saved_world_size}, now W={info.world_size}) in {res.load_ms:.0f} ms"
+                    + (f"; skipped {res.skipped}" if res.skipped else ""),
+                    flush=True,
+                )
+    t_resume = time.time()
+    # Restart-time breakdown (spec 3.4), rank 0's view. The first step's extra time over a
+    # steady step (warmup / torch.compile) comes from metrics.jsonl: see phoenix.chaos.goodput.
+    launch_t = os.environ.get(events.LAUNCH_T_ENV)
+    proc_t = events.process_start_time()
+    in_agent_restart = "." in trainer.attempt  # torchrun restarted us: launch_t is stale
+    phases = {
+        "spawn": (proc_t - float(launch_t)) * 1e3
+        if launch_t and proc_t and not in_agent_restart
+        else None,
+        "import": (_T_IMPORTED - proc_t) * 1e3 if proc_t else None,
+        "rendezvous": (t_init - t0) * 1e3,
+        "build": (t_build - t_init) * 1e3,
+        "ckpt_read": res.read_ms if res else 0.0,
+        "reshard": res.reshard_ms if res else 0.0,
+        "data_seek": seek_ms,
+        "other": ((t0 - t_main) + (t_resume - t_build)) * 1e3
+        - ((res.read_ms + res.reshard_ms) if res else 0.0)
+        - seek_ms,
+    }
+    trainer.event(
+        "startup",
+        world_size=info.world_size,
+        resumed_step=res.step if res else None,
+        saved_world_size=res.saved_world_size if res else None,
+        skipped=res.skipped if res else [],
+        phases_ms=phases,
+        pid=os.getpid(),
+    )
     if info.rank == 0:
         print(
             f"[phoenix] config={cfg.name} hash={cfg.config_hash()[:12]} W={info.world_size} "
             f"params={trainer.n_params / 1e6:.2f}M grad_accum={trainer.grad_accum} "
-            f"device={info.device}",
+            f"device={info.device} attempt={trainer.attempt}",
             flush=True,
         )
-    trainer.fit(args.steps or cfg.train.total_steps)
+    target = args.steps or cfg.train.total_steps
+    trainer.fit(target)
     trainer.close()
+    trainer.event("finished", step=trainer.step)
     shutdown_distributed()
 
 

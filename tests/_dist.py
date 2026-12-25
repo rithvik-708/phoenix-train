@@ -25,22 +25,38 @@ SMALL_MODEL = {
 }
 
 
+def small_config_dict(
+    data_path: str,
+    data: dict[str, Any] | None = None,
+    ckpt: dict[str, Any] | None = None,
+    **train: Any,
+) -> dict[str, Any]:
+    base = {"seq_len": 64, "global_batch_seqs": 24, "micro_batch_seqs": 2, "warmup_steps": 5}
+    return {
+        "name": "test-small",
+        "model": SMALL_MODEL,
+        "train": {**base, **train},
+        "data": {"path": str(data_path), "block_shards": 2, **(data or {})},
+        "ckpt": ckpt or {},
+    }
+
+
 def small_config(
     data_path: str,
     data: dict[str, Any] | None = None,
     ckpt: dict[str, Any] | None = None,
     **train: Any,
 ) -> Config:
-    base = {"seq_len": 64, "global_batch_seqs": 24, "micro_batch_seqs": 2, "warmup_steps": 5}
-    return from_dict(
-        {
-            "name": "test-small",
-            "model": SMALL_MODEL,
-            "train": {**base, **train},
-            "data": {"path": data_path, "block_shards": 2, **(data or {})},
-            "ckpt": ckpt or {},
-        }
-    )
+    return from_dict(small_config_dict(data_path, data, ckpt, **train))
+
+
+def write_small_config(path: Any, data_path: Any, **kw: Any) -> str:
+    """The small config as a YAML file, for tests that launch the trainer CLI."""
+    import yaml
+
+    with open(path, "w") as f:
+        yaml.safe_dump(small_config_dict(str(data_path), **kw), f)
+    return str(path)
 
 
 def free_port() -> int:
