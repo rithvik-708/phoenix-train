@@ -77,3 +77,18 @@ def test_dataset_location_is_not_part_of_the_hash():
     assert a.config_hash() == b.config_hash()
     c = from_dict({"name": "x", "data": {"path": "data/a", "block_shards": 8}})
     assert a.config_hash() != c.config_hash()  # changes the order: part of the identity
+
+
+def test_checkpoint_mode_settings_are_not_part_of_the_hash():
+    """An async run resumes a sync checkpoint and vice versa: the format is the same."""
+    base = from_dict({"name": "x"})
+    for ckpt in (
+        {"mode": "sync"},
+        {"backpressure": "skip"},
+        {"dedup": "rank0"},
+        {"commit_timeout_s": 5.0},
+    ):
+        assert from_dict({"name": "x", "ckpt": ckpt}).config_hash() == base.config_hash()
+    for bad in ({"mode": "fast"}, {"backpressure": "drop"}, {"dedup": "none"}):
+        with pytest.raises(ValueError):
+            from_dict({"name": "x", "ckpt": bad})

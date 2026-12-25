@@ -7,8 +7,8 @@ Tensors are flattened to string keys:
 For each tensor this rank knows its rectangle in the global tensor. FSDP2 shards dim 0 with
 torch.chunk semantics (docs/notes/fsdp2-sharding.md): chunk = ceil(n/W), rank r holds rows
 [min(r*chunk, n), min((r+1)*chunk, n)), so trailing ranks can hold zero rows. Replicated tensors
-(plain tensors such as Adam's scalar `step`, or DTensors with Replicate) are written by rank 0
-only.
+(plain tensors such as Adam's scalar `step`, or DTensors with Replicate) are written once, by
+the rank assign_writers picks.
 
 Everything else (optimizer hyper-parameters, scheduler, loader, RNG) is JSON: no pickle in a
 checkpoint, so loading one never executes code.
@@ -17,6 +17,7 @@ checkpoint, so loading one never executes code.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import math
 import random
 from dataclasses import dataclass
@@ -26,8 +27,9 @@ import numpy as np
 import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
-SHARD0 = "shard0"
-REPLICATE = "replicate"
+from phoenix.ckpt.commit import REPLICATE, SHARD0
+from phoenix.ckpt.format import align_up
+from phoenix.ckpt.reshard import chunk_rows
 
 
 @dataclass
@@ -67,6 +69,36 @@ def rectangle(t: torch.Tensor, rank: int) -> tuple[torch.Tensor, list[int], list
 def _entry(key: str, t: torch.Tensor, rank: int) -> TensorEntry:
     local, gshape, offs, placement = rectangle(t, rank)
     return TensorEntry(key, local, gshape, offs, placement, placement == SHARD0 or rank == 0)
+
+
+def assign_writers(
+    entries: list[TensorEntry], rank: int, world_size: int, balanced: bool = True
+) -> list[TensorEntry]:
+    """Pick one writer for every replicated tensor (SPEC §3.2 dedup). Sharded tensors are
+    always written by their owner.
+
+    balanced=False: rank 0 writes them all (week 3). balanced=True: worst-fit, biggest first to
+    the rank with the fewest bytes so far, counting each rank's sharded bytes. A pure function
+    of keys, shapes, dtypes and W, which every rank knows, so it needs no collective and every
+    rank reaches the same assignment.
+    """
+    if not balanced or world_size == 1:
+        return [dataclasses.replace(e, write=e.placement == SHARD0 or rank == 0) for e in entries]
+    load = [0] * world_size
+    for e in entries:
+        if e.placement == SHARD0:
+            row = e.local.element_size() * math.prod(e.global_shape[1:])
+            for r in range(world_size):
+                load[r] += align_up(chunk_rows(e.global_shape[0], world_size, r)[1] * row)
+    reps = [e for e in entries if e.placement != SHARD0]
+    owner: dict[str, int] = {}
+    for e in sorted(reps, key=lambda e: (-e.local.numel() * e.local.element_size(), e.key)):
+        r = min(range(world_size), key=lambda r: (load[r], r))
+        owner[e.key] = r
+        load[r] += align_up(e.local.numel() * e.local.element_size())
+    return [
+        dataclasses.replace(e, write=e.placement == SHARD0 or owner[e.key] == rank) for e in entries
+    ]
 
 
 def param_fqns(model: torch.nn.Module) -> dict[int, str]:

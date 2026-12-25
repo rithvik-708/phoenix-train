@@ -4,12 +4,16 @@
       LATEST                    -> "step_00000100" (a hint for humans and tools)
       step_00000100/
         rank0.bin ... rank{W-1}.bin
-        manifest.json           <- written last; the checkpoint exists iff this exists
+        manifest.json           <- the checkpoint exists iff this exists
+        rank{r}.json            (async saves only: each rank's record, already in the manifest)
+      .inflight-<run>-<seq>-step_00000200/   an async save being written; never loaded
+      .replaced-step_00000100/  a committed step being re-saved; removed after the new commit
 
 A rank file is its chunks concatenated, each starting at a 4 KiB-aligned offset so a loader can
 mmap or O_DIRECT-read any chunk. Every chunk is a rectangle of a global tensor:
-`global_offsets` + `local_shape`. Week 3 loads only at the saving world size; the rectangles are
-what lets week 4 load at any other one without a format change.
+`global_offsets` + `local_shape`, which is what lets a checkpoint load at any world size
+(phoenix/ckpt/reshard.py). Loaders only look at `step_*` directories; how one comes to exist
+(sync: manifest written last; async: directory renamed into place) is in phoenix/ckpt/commit.py.
 
 Manifest (JSON, sorted keys):
     format, version, step, world_size, mesh, config_hash, created_unix
@@ -22,11 +26,16 @@ Manifest (JSON, sorted keys):
 from __future__ import annotations
 
 import json
+from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
 import xxhash
+
+if TYPE_CHECKING:
+    import torch
+
+# torch is imported lazily: the writer process uses this module and never loads torch.
 
 FORMAT = "phoenix-ckpt"
 VERSION = 1
@@ -36,21 +45,26 @@ LATEST = "LATEST"
 STEP_PREFIX = "step_"
 REPLACED_PREFIX = ".replaced-"  # a committed dir being re-saved, deleted after the new commit
 
-_DTYPES = {
-    str(d).removeprefix("torch."): d
-    for d in (
-        torch.float32,
-        torch.float64,
-        torch.float16,
-        torch.bfloat16,
-        torch.int64,
-        torch.int32,
-        torch.int16,
-        torch.int8,
-        torch.uint8,
-        torch.bool,
-    )
-}
+
+@cache
+def _dtypes() -> dict[str, torch.dtype]:
+    import torch
+
+    return {
+        str(d).removeprefix("torch."): d
+        for d in (
+            torch.float32,
+            torch.float64,
+            torch.float16,
+            torch.bfloat16,
+            torch.int64,
+            torch.int32,
+            torch.int16,
+            torch.int8,
+            torch.uint8,
+            torch.bool,
+        )
+    }
 
 
 class CheckpointError(RuntimeError):
@@ -59,14 +73,14 @@ class CheckpointError(RuntimeError):
 
 def dtype_name(d: torch.dtype) -> str:
     name = str(d).removeprefix("torch.")
-    if name not in _DTYPES:
+    if name not in _dtypes():
         raise TypeError(f"unsupported checkpoint dtype {d}")
     return name
 
 
 def dtype_from_name(name: str) -> torch.dtype:
     try:
-        return _DTYPES[name]
+        return _dtypes()[name]
     except KeyError:
         raise CheckpointError(f"unknown dtype {name!r} in manifest") from None
 
@@ -77,11 +91,15 @@ def align_up(n: int, a: int = ALIGN) -> int:
 
 def tensor_bytes(t: torch.Tensor) -> memoryview:
     """Raw bytes of a contiguous CPU tensor, for any dtype (bf16 has no numpy dtype)."""
+    import torch
+
     t = t.detach().contiguous().reshape(-1)
     return memoryview(t.view(torch.uint8).numpy())  # type: ignore[arg-type]
 
 
 def tensor_from_bytes(buf: bytes | bytearray, dtype: torch.dtype, shape: list[int]) -> torch.Tensor:
+    import torch
+
     if len(buf) == 0:
         return torch.empty(shape, dtype=dtype)
     raw = torch.frombuffer(bytearray(buf), dtype=torch.uint8)

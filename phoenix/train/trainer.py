@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
+from phoenix.ckpt.async_ckpt import AsyncCheckpointer
 from phoenix.ckpt.checkpointer import Checkpointer, LoadResult, SaveStats
 from phoenix.data.loader import TokenLoader
 from phoenix.data.shards import DatasetManifest
@@ -218,6 +219,7 @@ class Trainer:
         metrics_path: str | Path | None = None,
         ckpt_dir: str | Path | None = None,
         ckpt_fault: Any = None,
+        writer_fault: Any = None,
     ):
         self.cfg = cfg
         self.info = info
@@ -234,17 +236,29 @@ class Trainer:
         dev_name = torch.cuda.get_device_name(info.device) if info.device.type == "cuda" else None
         self.peak = peak_flops_for(dev_name)
         self.fwd_model: Any = torch.compile(self.model) if cfg.train.compile else self.model
-        self.ckpt = (
-            Checkpointer(
-                ckpt_dir,
-                keep=cfg.ckpt.keep,
-                rank=info.rank,
-                world_size=info.world_size,
-                fault=ckpt_fault,
-            )
-            if ckpt_dir is not None
-            else None
-        )
+        self.ckpt: Checkpointer | None = None
+        if ckpt_dir is not None:
+            c = cfg.ckpt
+            if c.mode == "async":
+                self.ckpt = AsyncCheckpointer(
+                    ckpt_dir,
+                    keep=c.keep,
+                    rank=info.rank,
+                    world_size=info.world_size,
+                    balanced_dedup=c.dedup == "balanced",
+                    backpressure=c.backpressure,
+                    commit_timeout_s=c.commit_timeout_s,
+                    writer_fault=writer_fault,
+                )
+            else:
+                self.ckpt = Checkpointer(
+                    ckpt_dir,
+                    keep=c.keep,
+                    rank=info.rank,
+                    world_size=info.world_size,
+                    fault=ckpt_fault,
+                    balanced_dedup=c.dedup == "balanced",
+                )
 
     # ------------------------------------------------------------------ checkpointing
     def save_checkpoint(self) -> SaveStats:
@@ -259,6 +273,13 @@ class Trainer:
                 state={"loader": self.data.state_dict(), "config": self.cfg.to_dict()},
                 config_hash=self.cfg.config_hash(),
             )
+
+    def wait_checkpoint(self) -> dict[str, Any] | None:
+        """Async: block until this rank's in-flight save is finished (rank 0: committed or
+        abandoned). Sync: nothing is ever in flight."""
+        if isinstance(self.ckpt, AsyncCheckpointer):
+            return self.ckpt.wait()
+        return None
 
     def resume(self, step: int | None = None) -> LoadResult | None:
         """Restore model, optimizer, scheduler, RNG, loader position and step from the newest
@@ -316,6 +337,7 @@ class Trainer:
         losses = []
         tokens_per_step = self.cfg.train.global_batch_seqs * self.cfg.train.seq_len
         every = self.cfg.ckpt.every if self.ckpt is not None else 0
+        committed: tuple[int, float] | None = None
         while self.step < until_step:
             lr = self.sched.get_last_lr()[0]
             t0 = time.perf_counter()
@@ -328,6 +350,11 @@ class Trainer:
             ckpt_ms = None
             if every and self.step % every == 0:
                 ckpt_ms = self.save_checkpoint().blocking_ms
+            if isinstance(self.ckpt, AsyncCheckpointer):
+                self.ckpt.poll()
+                for r in self.ckpt.take_finished():
+                    if r["status"] == "committed":
+                        committed = (r["step"], r["durable_ms"])
             if self.step % self.cfg.train.log_every == 0:
                 self.logger.log(
                     {
@@ -339,14 +366,23 @@ class Trainer:
                         "step_time_ms": dt * 1e3,
                         "mfu": mfu(self.n_params, tps, self.info.world_size, self.peak),
                         "ckpt_blocking_ms": ckpt_ms,
+                        # async: a save that committed since the last record, and how long it
+                        # took from snapshot to commit (time-to-durable)
+                        "ckpt_committed_step": committed[0] if committed else None,
+                        "ckpt_durable_ms": committed[1] if committed else None,
                         "batch_hash": res.batch_hash,
                     }
                 )
+                committed = None
             if self.info.rank == 0 and self.step % 10 == 0:
                 print(f"step {self.step:5d} loss {res.loss:.4f} tok/s {tps:,.0f}", flush=True)
         return losses
 
     def close(self) -> None:
+        """Finish an in-flight checkpoint and stop its writer, then close the logs. Call before
+        exit_process(): os._exit skips every other cleanup."""
+        if isinstance(self.ckpt, AsyncCheckpointer):
+            self.ckpt.close()
         self.logger.close()
         self.data.close()
 
@@ -359,6 +395,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--timeout-s", type=float, default=600.0)
     ap.add_argument("--ckpt-dir", default=None, help="default: <out>/ckpt")
     ap.add_argument("--ckpt-every", type=int, default=None, help="override ckpt.every")
+    ap.add_argument("--ckpt-mode", choices=("async", "sync"), default=None, help="ckpt.mode")
     ap.add_argument(
         "--resume",
         default="auto",
@@ -369,6 +406,8 @@ def main(argv: list[str] | None = None) -> None:
     cfg = load_config(args.config)
     if args.ckpt_every is not None:
         cfg = dataclasses.replace(cfg, ckpt=dataclasses.replace(cfg.ckpt, every=args.ckpt_every))
+    if args.ckpt_mode is not None:
+        cfg = dataclasses.replace(cfg, ckpt=dataclasses.replace(cfg.ckpt, mode=args.ckpt_mode))
     info = init_distributed(args.timeout_s)
     out = Path(args.out)
     ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else out / "ckpt"

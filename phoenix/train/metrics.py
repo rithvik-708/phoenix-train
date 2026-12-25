@@ -40,6 +40,8 @@ class JsonlLogger:
         "step_time_ms",
         "mfu",
         "ckpt_blocking_ms",
+        "ckpt_committed_step",
+        "ckpt_durable_ms",
         "batch_hash",
     )
 

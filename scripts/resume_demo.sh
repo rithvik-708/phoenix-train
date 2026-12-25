@@ -24,6 +24,8 @@ pkill -9 -f -- "--out $R/killed" || true
 wait || true
 sleep 1
 if pgrep -f -- "--out $R/killed" > /dev/null; then echo "kill failed"; exit 1; fi
+# Async checkpoint writers die with their trainer (PR_SET_PDEATHSIG); none may be left.
+if pgrep -f "phoenix.ckpt.writer" > /dev/null; then echo "orphan checkpoint writer"; exit 1; fi
 echo "killed after $(wc -l < "$R/killed/metrics.jsonl") steps; committed: $(ls "$R/killed/ckpt" | tr '\n' ' ')"
 
 echo "== resume at W=$NPROC_RESUME (auto: newest valid checkpoint)"
@@ -46,9 +48,10 @@ steps = range(1, n + 1)
 hashes = sum(a[s]["batch_hash"] == b[s]["batch_hash"] for s in steps)
 bitwise = sum(a[s]["loss"] == b[s]["loss"] for s in steps)
 dmax = max(abs(a[s]["loss"] - b[s]["loss"]) for s in steps)
-ms = [round(b[s]["ckpt_blocking_ms"]) for s in sorted(b) if b[s]["ckpt_blocking_ms"] is not None]
+ms = [round(b[s]["ckpt_blocking_ms"], 1) for s in sorted(b) if b[s]["ckpt_blocking_ms"] is not None]
+dur = [round(b[s]["ckpt_durable_ms"]) for s in sorted(b) if b[s].get("ckpt_durable_ms") is not None]
 print(f"W {w0}->{w1}: batch_hash match {hashes}/{n}; bitwise-equal losses {bitwise}/{n}; "
-      f"max |dloss| {dmax:.2e}; sync save blocking ms {ms}")
+      f"max |dloss| {dmax:.2e}; save blocking ms {ms}; time-to-durable ms {dur}")
 ok = hashes == n and (bitwise == n if w0 == w1 else True)
 sys.exit(0 if ok else 1)
 PY
