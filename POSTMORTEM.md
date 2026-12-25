@@ -2,6 +2,83 @@
 
 Real problems hit during development, newest first.
 
+## 2026-12-25: the chaos run and a parallel build pushed the laptop into OOM
+
+**Symptom.** In the second 30-minute run (W=4), all four ranks went silent at step 621 with no
+fault injected. The watchdogs fired as designed (`hang_detected`, every rank silent), and the
+job recovered. But the `lose_gpu` fault due at that moment was neither injected nor reported,
+and the run's checks would have failed. The kernel log at the same second: swap full, and the
+OOM killer **killed an unrelated 4.6 GB `rustc` build** in another terminal.
+
+**Cause.** The run held ~2.9 GB (four ranks at ~0.7 GB, plus writers and staging), the build
+held 4.6 GB, and browsers the rest of 15 GB plus 4 GB of swap. While the system thrashed, every
+rank stalled for more than the 10 s hang timeout: a "hang" the watchdog was right to report.
+The injector's `lose_gpu` raised in the middle (deferral reasons weren't printed then, so the
+exact error is lost). It had already asked the supervisor for W−1, so a failed injection still
+changed the next attempt's world size.
+
+**Fix.**
+- The chaos runner raises its own `oom_score_adj` to 1000 (no privilege needed), and every
+  rank and writer inherits it. Under memory pressure the kernel kills the chaos run first, not
+  the user's other work.
+- `make chaos` runs at W=3 (min 2), about 2.2 GB.
+- `lose_gpu` picks its target before asking for the W change, so a failed injection has no
+  side effects. Deferred faults are printed when they happen.
+- The run was stopped (through its new SIGTERM handler, which kills the job's processes) and
+  redone. The watchdog behaved correctly throughout: a whole-node stall longer than the
+  timeout is indistinguishable from a hang, and restarting is the right response.
+
+## 2026-12-25: three watchdogs, three SIGKILLs, no hang report
+
+**Found by** the first 30-minute chaos run (W=3 after a lost GPU). Rank 0 was SIGSTOPped, and
+10 s later all three ranks were dead from SIGKILL. The job recovered, but `events.jsonl` had no
+`hang_detected`, so the supervisor logged the exit as `exit 1` and the verdict was
+`no watchdog report`.
+
+**Cause.** With W=3, two healthy watchdogs see the silence within the same poll interval.
+Each SIGKILLed the silent ranks on its host, which included the *other healthy rank*, since
+every rank goes silent in a hang, and only then wrote its report. Each killed the other before
+it could write. At W=2 there is only one healthy watchdog, so the smoke test (W=2) and the
+supervisor test (W=2) could not see it.
+
+**Fix.** The watchdog writes its report first, then kills. The supervisor's hang test now runs
+at W=3. Against the old order it failed 2 runs out of 3 (it's a race); with the fix it passes.
+The diagnostic run had mixed code versions after the fix (the supervisor launches fresh
+processes per attempt), so it was stopped and the 30-minute run was redone from scratch.
+
+## 2026-12-25: the chaos "writer crash" killed a writer that had already finished
+
+**Found by** the chaos smoke test's own verdict: `writer: no failed save reported (writer_died)`.
+The fault event said the kill landed at 4,702,208 bytes, the whole rank file, and the step the
+writer was saving committed 120 ms later.
+
+**Cause.** The injector polled the in-flight rank file's size, and only once it passed the
+target offset did it scan `/proc` for the writer's pid. On a busy laptop that scan takes tens of
+milliseconds. A small model's rank file is written and renamed in a few milliseconds, so by
+the time the kill arrived, the save was done and the writer was idle. Killing an idle writer
+is harmless: the next save respawns it quietly. So the "fault" tested nothing.
+
+**Fix.** The writer's pid is resolved before waiting, so the kill follows the size check
+within microseconds. The event records `mid_persist` (did the tmp file still exist when the kill
+landed?). A late kill is judged by the weaker rule (training carried on and a later save
+committed) instead of being counted as a tested crash. The rerun killed the writer 2.5 MB into a
+5.5 MB file, and the save was reported `writer_died`.
+
+## 2026-12-25: a late writer recreated the in-flight dir rank 0 had just deleted
+
+**Found by** `test_ft_diskfull.py[async]`. After an injected ENOSPC, an
+`.inflight-…-step_2` dir was left behind, though rank 0's writer had deleted it on giving up.
+
+**Cause.** Rank 1's writer failed after rank 0's had, and wrote its `rank1.failed` marker
+with `mkdir(parents=True, exist_ok=True)` first, recreating the dir. A writer that *starts* its
+save after rank 0 has given up also recreates it (`save()` makes the dir). That second race
+can't be fixed by ordering, because nothing tells a writer that rank 0 has already given up.
+
+**Fix.** The marker path no longer creates the dir: if it is gone, rank 0 has already given
+up. The remaining race leaves a dir with no data in it, and the next commit's retention pass
+removes it. The test now asserts exactly that (under 4 KiB of litter, gone after the next
+commit) and no longer asserts "nothing left".
+
 ## 2026-12-25: retention could delete the checkpoint it had just committed
 
 **Found by** review, before it ran in anger. `_retain` ranked committed checkpoints by step number

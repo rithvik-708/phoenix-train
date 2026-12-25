@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml/badge.svg)](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml)
 
-> **Status: work in progress (week 5 of 8).** No performance claims yet. Every number in this README
+> **Status: work in progress (week 6 of 8).** No performance claims yet. Every number in this README
 > will be measured and linked to raw results in `results/`. The target claim is in [docs/SPEC.md](docs/SPEC.md) §0.
 
 ## What works today
@@ -45,8 +45,24 @@
   file and every step of the commit) never yield a partial checkpoint, always load the newest
   committed one, and the next save commits. The GPU path (side-stream copy into pinned memory)
   is written but not yet run.
+- **Fault tolerance** ([DESIGN.md §5](DESIGN.md#5-fault-tolerance-and-chaos-week-6)): `phoenix-run`
+  relaunches torchrun after any failure and drops to W−1 after repeated failures without
+  progress. The trainer resumes from the newest valid checkpoint and reshards it if W changed.
+  Hangs are caught by per-step heartbeats in the rendezvous store and a watchdog on every rank,
+  so a frozen rank 0 is caught too. A failed save (full disk, dead writer) is logged and
+  training goes on.
+- **Chaos harness with goodput accounting**: Poisson-scheduled SIGKILLs, SIGSTOPs, writer kills
+  mid-persist, flipped checkpoint bytes, disk-full windows and lost GPUs. Each recovery is checked
+  against what must happen, and every computed step's `batch_hash` is checked against the
+  uninterrupted order. The report gives goodput, lost work, restart time by phase (spawn,
+  import, rendezvous, read, reshard, seek, warmup) and the Young/Daly prediction from the run's
+  own δ, MTBF and R. On a laptop CPU (W=3, `tiny`) there were 30 minutes of Poisson faults
+  (MTBF 150 s): 11 faults of all six kinds, every recovery as required, 1689/1689 batch hashes
+  matching, and goodput **0.930** against **0.941** predicted
+  ([results/cpu-laptop/chaos_30min.json](results/cpu-laptop/chaos_30min.json), DESIGN §5.7).
 - Per-step JSONL metrics: step, loss, grad_norm, lr, tokens/s, step time, MFU, `ckpt_blocking_ms`,
-  `ckpt_committed_step` / `ckpt_durable_ms` (async), `batch_hash`.
+  `ckpt_committed_step` / `ckpt_durable_ms` (async), `batch_hash`, wall time and attempt; plus a
+  run event log (launches, exits, faults, commits, failed saves, hangs).
 
 ## Quickstart (CPU)
 
@@ -60,6 +76,8 @@ make bench-e6      # loader throughput, seek time, cache sweep
 make resume-demo   # SIGKILL a 2-rank run mid-training, resume, compare all steps bitwise
 make elastic-demo  # same, but kill at 4 ranks and resume on 2
 make bench-ckpt    # checkpoint stall: sync vs async, plan cache, writer cost, dedup balance
+make chaos-smoke   # every fault kind once under phoenix-run (W=2): a few minutes
+make chaos         # 30 min of Poisson faults at W=3 -> results/cpu-laptop/chaos_30min.json
 make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 ```
 
@@ -72,7 +90,7 @@ make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 | 3 ✅ | Sync checkpointer: manifest, two-phase commit, RNG/loader state, **bitwise resume test** |
 | 4 ✅ | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
 | 5 ✅ (CPU) | Async: staging buffer, writer process, plan cache, dedup, 200-kill crash test. The GPU side-stream path and nsys trace are still to run |
-| 6 | Fault tolerance, chaos harness, goodput accounting |
+| 6 ✅ (CPU) | Supervisor, heartbeat watchdog, chaos harness, goodput accounting; 30-min CPU chaos run recovers from every fault type. NCCL hangs and a real-disk quota on the GPU node are still to run |
 | 7 | 4× A100 benchmarks against PyTorch DCP |
 | 8 | Write-up |
 
@@ -86,4 +104,5 @@ framework: the trainer is deliberately minimal and the infrastructure is the pro
 - [docs/SPEC.md](docs/SPEC.md): full project spec
 - [DESIGN.md](DESIGN.md): data loader and checkpoint formats, commit protocol, design choices
 - [docs/notes/fsdp2-sharding.md](docs/notes/fsdp2-sharding.md): observed FSDP2 dim-0 sharding (uneven and empty shards)
+- [docs/notes/ft-spike.md](docs/notes/ft-spike.md): what torchrun and gloo do when a rank hangs
 - [POSTMORTEM.md](POSTMORTEM.md): what broke during development and why

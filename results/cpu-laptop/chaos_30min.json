@@ -1,0 +1,579 @@
+{
+ "host": {
+  "cpu": "13th Gen Intel(R) Core(TM) i7-13620H",
+  "python": "3.12.16"
+ },
+ "args": {
+  "config": "configs/tiny.yaml",
+  "nproc": 3,
+  "min_nproc": 2,
+  "steps": 1600,
+  "ckpt_every": 20,
+  "hang_timeout_s": 10.0,
+  "pg_timeout_s": 120.0,
+  "faults": "all",
+  "duration_s": 1800.0,
+  "mtbf_s": 150.0,
+  "start_s": 20.0,
+  "fixed_gap_s": null,
+  "seed": 0,
+  "hang_rank_first": 0,
+  "max_failures": 100,
+  "out": "runs/chaos",
+  "report": "results/cpu-laptop/chaos_30min.json",
+  "oom_score_adj": 1000
+ },
+ "wall_start": 1798202989.485209,
+ "schedule": [
+  {
+   "at_s": 299.091,
+   "kind": "corrupt",
+   "seed": 1739178872
+  },
+  {
+   "at_s": 674.676,
+   "kind": "crash",
+   "seed": 3564191072
+  },
+  {
+   "at_s": 728.889,
+   "kind": "writer",
+   "seed": 2046968324
+  },
+  {
+   "at_s": 795.375,
+   "kind": "lose_gpu",
+   "seed": 3829653368
+  },
+  {
+   "at_s": 1153.454,
+   "kind": "hang",
+   "seed": 2167613558
+  },
+  {
+   "at_s": 1175.951,
+   "kind": "diskfull",
+   "seed": 600203567
+  },
+  {
+   "at_s": 1387.419,
+   "kind": "diskfull",
+   "seed": 3134603515
+  },
+  {
+   "at_s": 1398.909,
+   "kind": "writer",
+   "seed": 3652757268
+  },
+  {
+   "at_s": 1571.704,
+   "kind": "hang",
+   "seed": 2027837527
+  },
+  {
+   "at_s": 1694.787,
+   "kind": "corrupt",
+   "seed": 1519522183
+  },
+  {
+   "at_s": 1780.207,
+   "kind": "crash",
+   "seed": 2623739577
+  }
+ ],
+ "deferred": [],
+ "faults": [
+  {
+   "kind": "corrupt",
+   "t": 1798203288.643719,
+   "exit_reason": "exit 1",
+   "latest_at_exit": 220,
+   "resumed_step": 200,
+   "world_size": [
+    3,
+    3
+   ],
+   "restart_s": 2.8258965015411377,
+   "fell_back_from": 220,
+   "ok": true
+  },
+  {
+   "kind": "crash",
+   "t": 1798203664.2118073,
+   "exit_reason": "exit 1",
+   "latest_at_exit": 480,
+   "resumed_step": 480,
+   "world_size": [
+    3,
+    3
+   ],
+   "restart_s": 2.590777635574341,
+   "ok": true
+  },
+  {
+   "kind": "writer",
+   "t": 1798203720.6430624,
+   "failed_saves": [
+    [
+     "rank0",
+     520,
+     "writer_died"
+    ]
+   ],
+   "next_commit_step": 540,
+   "ok": true
+  },
+  {
+   "kind": "lose_gpu",
+   "t": 1798203784.9303784,
+   "exit_reason": "exit 1",
+   "latest_at_exit": 560,
+   "resumed_step": 560,
+   "world_size": [
+    3,
+    2
+   ],
+   "restart_s": 2.684662103652954,
+   "ok": true
+  },
+  {
+   "kind": "hang",
+   "t": 1798204142.9694982,
+   "exit_reason": "hang",
+   "latest_at_exit": 760,
+   "resumed_step": 760,
+   "world_size": [
+    2,
+    2
+   ],
+   "restart_s": 2.399984836578369,
+   "detect_s": 10.28671646118164,
+   "ok": true
+  },
+  {
+   "kind": "diskfull",
+   "t": 1798204165.5127118,
+   "failed_saves": [
+    [
+     "rank1",
+     780,
+     "error"
+    ],
+    [
+     "rank0",
+     780,
+     "error"
+    ]
+   ],
+   "next_commit_step": 800,
+   "ok": true
+  },
+  {
+   "kind": "diskfull",
+   "t": 1798204376.9903505,
+   "failed_saves": [
+    [
+     "rank0",
+     900,
+     "error"
+    ],
+    [
+     "rank1",
+     900,
+     "error"
+    ],
+    [
+     "rank1",
+     920,
+     "error"
+    ],
+    [
+     "rank0",
+     920,
+     "error"
+    ]
+   ],
+   "next_commit_step": 960,
+   "ok": true
+  },
+  {
+   "kind": "writer",
+   "t": 1798204453.8471096,
+   "failed_saves": [
+    [
+     "rank1",
+     940,
+     "writer_died"
+    ]
+   ],
+   "next_commit_step": 960,
+   "ok": true
+  },
+  {
+   "kind": "hang",
+   "t": 1798204561.2412732,
+   "exit_reason": "hang",
+   "latest_at_exit": 1000,
+   "resumed_step": 1000,
+   "world_size": [
+    2,
+    2
+   ],
+   "restart_s": 2.678842544555664,
+   "detect_s": 9.935250043869019,
+   "ok": true
+  },
+  {
+   "kind": "corrupt",
+   "t": 1798204684.3249214,
+   "exit_reason": "exit 1",
+   "latest_at_exit": 1060,
+   "resumed_step": 1040,
+   "world_size": [
+    2,
+    2
+   ],
+   "restart_s": 2.5238168239593506,
+   "fell_back_from": 1060,
+   "ok": true
+  },
+  {
+   "kind": "crash",
+   "t": 1798204769.7458704,
+   "exit_reason": "exit 1",
+   "latest_at_exit": 1080,
+   "resumed_step": 1080,
+   "world_size": [
+    2,
+    2
+   ],
+   "restart_s": 2.48544979095459,
+   "ok": true
+  }
+ ],
+ "by_kind": {
+  "crash": [
+   true,
+   true
+  ],
+  "hang": [
+   true,
+   true
+  ],
+  "writer": [
+   true,
+   true
+  ],
+  "corrupt": [
+   true,
+   true
+  ],
+  "diskfull": [
+   true,
+   true
+  ],
+  "lose_gpu": [
+   true
+  ]
+ },
+ "batch_hash": {
+  "records": 1689,
+  "match": 1689
+ },
+ "checkpoints": {
+  "step_00001600": [],
+  "step_00001580": [],
+  "step_00001560": []
+ },
+ "survivors": [],
+ "restart_ms_median": {
+  "detect": 366.63079261779785,
+  "relaunch": 0.2999305725097656,
+  "spawn": 951.8349170684814,
+  "import": 1212.317705154419,
+  "rendezvous": 3.8971900939941406,
+  "build": 348.8283157348633,
+  "ckpt_read": 42.76215299614705,
+  "reshard": 31.54904899565736,
+  "data_seek": 0.022934000298846513,
+  "other": 3.4083249702234752,
+  "first_step": 2018.7338600007934,
+  "warmup": 413.2326960025239
+ },
+ "goodput": {
+  "wall_s": 2665.4563348293304,
+  "useful_s": 2478.033263459758,
+  "goodput": 0.9296844337982475,
+  "lost_s": 135.83330135202414,
+  "ckpt_stall_s": 1.5369403879594756,
+  "downtime_s": 50.052829629588814,
+  "steps_final": 1600,
+  "steps_computed": 1689,
+  "restarts": 7,
+  "median_step_s": 1.633562394999899,
+  "failures": [
+   {
+    "attempt": "0",
+    "fault": "corrupt",
+    "t_fault": 1798203288.643719,
+    "t_exit": 1798203289.0103498,
+    "reason": "exit 1",
+    "last_step": 221,
+    "latest_at_exit": 220,
+    "resumed_step": 200,
+    "world_size": [
+     3,
+     3
+    ],
+    "skipped": [
+     "step_00000220: CheckpointError: step_00000220/rank0.bin: checksum mismatch at model/layers.2.attn.wo.weight"
+    ],
+    "lost_steps": 21,
+    "lost_s": 29.10169334600505,
+    "downtime_s": 3.1934399604797363,
+    "restart_ms": {
+     "detect": 366.63079261779785,
+     "relaunch": 2.240896224975586,
+     "spawn": 1029.4575691223145,
+     "import": 1264.9290561676025,
+     "rendezvous": 9.277820587158203,
+     "build": 355.7932376861572,
+     "ckpt_read": 57.47971600067103,
+     "reshard": 101.89489700132981,
+     "data_seek": 0.022627005819231272,
+     "other": 6.158237134513911,
+     "first_step": 1643.331298000703,
+     "warmup": 366.25228250341024
+    }
+   },
+   {
+    "attempt": "1",
+    "fault": "crash",
+    "t_fault": 1798203664.2118073,
+    "t_exit": 1798203664.5379646,
+    "reason": "exit 1",
+    "last_step": 483,
+    "latest_at_exit": 480,
+    "resumed_step": 480,
+    "world_size": [
+     3,
+     3
+    ],
+    "skipped": [],
+    "lost_steps": 3,
+    "lost_s": 3.9608379529963713,
+    "downtime_s": 2.9179184436798096,
+    "restart_ms": {
+     "detect": 326.1573314666748,
+     "relaunch": 0.29158592224121094,
+     "spawn": 951.8349170684814,
+     "import": 1221.703290939331,
+     "rendezvous": 5.894184112548828,
+     "build": 348.97327423095703,
+     "ckpt_read": 31.24097900581546,
+     "reshard": 27.237872993282508,
+     "data_seek": 0.022961001377552748,
+     "other": 2.957728320325259,
+     "first_step": 1709.8409780010115,
+     "warmup": 376.7629325047892
+    }
+   },
+   {
+    "attempt": "2",
+    "fault": "lose_gpu",
+    "t_fault": 1798203784.9303784,
+    "t_exit": 1798203785.3567982,
+    "reason": "exit 1",
+    "last_step": 569,
+    "latest_at_exit": 560,
+    "resumed_step": 560,
+    "world_size": [
+     3,
+     2
+    ],
+    "skipped": [],
+    "lost_steps": 9,
+    "lost_s": 11.835937097013812,
+    "downtime_s": 3.112366199493408,
+    "restart_ms": {
+     "detect": 426.419734954834,
+     "relaunch": 0.2999305725097656,
+     "spawn": 1042.9868698120117,
+     "import": 1203.277587890625,
+     "rendezvous": 3.8971900939941406,
+     "build": 348.8283157348633,
+     "ckpt_read": 47.418387002835516,
+     "reshard": 33.3189709999715,
+     "data_seek": 0.022934000298846513,
+     "other": 3.968425800849218,
+     "first_step": 2068.020724997041,
+     "warmup": 432.49227199703455
+    }
+   },
+   {
+    "attempt": "3",
+    "fault": "hang",
+    "t_fault": 1798204142.9694982,
+    "t_exit": 1798204153.5095809,
+    "reason": "hang",
+    "last_step": 774,
+    "latest_at_exit": 760,
+    "resumed_step": 760,
+    "world_size": [
+     2,
+     2
+    ],
+    "skipped": [],
+    "lost_steps": 14,
+    "lost_s": 23.0046293060077,
+    "downtime_s": 12.941264629364014,
+    "restart_ms": {
+     "detect": 10540.082693099976,
+     "relaunch": 0.3116130828857422,
+     "spawn": 760.202169418335,
+     "import": 1212.317705154419,
+     "rendezvous": 4.073143005371094,
+     "build": 345.72672843933105,
+     "ckpt_read": 42.76215299614705,
+     "reshard": 30.630888002633583,
+     "data_seek": 0.023612999939359725,
+     "other": 3.2785497824079357,
+     "first_step": 2061.003408001852,
+     "warmup": 413.2326960025239
+    }
+   },
+   {
+    "attempt": "4",
+    "fault": "hang",
+    "t_fault": 1798204561.2412732,
+    "t_exit": 1798204571.5287123,
+    "reason": "hang",
+    "last_step": 1005,
+    "latest_at_exit": 1000,
+    "resumed_step": 1000,
+    "world_size": [
+     2,
+     2
+    ],
+    "skipped": [],
+    "lost_steps": 5,
+    "lost_s": 8.165753372995823,
+    "downtime_s": 12.967074871063232,
+    "restart_ms": {
+     "detect": 10287.439107894897,
+     "relaunch": 0.3268718719482422,
+     "spawn": 1041.062831878662,
+     "import": 1208.8758945465088,
+     "rendezvous": 3.7012100219726562,
+     "build": 347.8357791900635,
+     "ckpt_read": 42.52772499603452,
+     "reshard": 30.729056998097803,
+     "data_seek": 0.02323999797226861,
+     "other": 3.15792814217275,
+     "first_step": 2018.7338600007934,
+     "warmup": 434.05496650302666
+    }
+   },
+   {
+    "attempt": "5",
+    "fault": "corrupt",
+    "t_fault": 1798204684.3249214,
+    "t_exit": 1798204684.6722426,
+    "reason": "exit 1",
+    "last_step": 1068,
+    "latest_at_exit": 1060,
+    "resumed_step": 1040,
+    "world_size": [
+     2,
+     2
+    ],
+    "skipped": [
+     "step_00001060: another rank failed to read it"
+    ],
+    "lost_steps": 28,
+    "lost_s": 45.13922060900222,
+    "downtime_s": 2.8718831539154053,
+    "restart_ms": {
+     "detect": 347.3212718963623,
+     "relaunch": 0.2903938293457031,
+     "spawn": 777.5588035583496,
+     "import": 1207.4007987976074,
+     "rendezvous": 3.885030746459961,
+     "build": 346.4539051055908,
+     "ckpt_read": 81.89169799879892,
+     "reshard": 99.95687699847622,
+     "data_seek": 0.022145002731122077,
+     "other": 5.7513503124937415,
+     "first_step": 1998.2355410029413,
+     "warmup": 339.1346405041986
+    }
+   },
+   {
+    "attempt": "6",
+    "fault": "crash",
+    "t_fault": 1798204769.7458704,
+    "t_exit": 1798204770.0874684,
+    "reason": "exit 1",
+    "last_step": 1089,
+    "latest_at_exit": 1080,
+    "resumed_step": 1080,
+    "world_size": [
+     2,
+     2
+    ],
+    "skipped": [],
+    "lost_steps": 9,
+    "lost_s": 14.625229668003158,
+    "downtime_s": 2.8282313346862793,
+    "restart_ms": {
+     "detect": 341.5980339050293,
+     "relaunch": 0.29850006103515625,
+     "spawn": 832.3185443878174,
+     "import": 1218.872308731079,
+     "rendezvous": 3.8056373596191406,
+     "build": 352.2167205810547,
+     "ckpt_read": 42.31116800656309,
+     "reshard": 31.54904899565736,
+     "data_seek": 0.02199300070060417,
+     "other": 3.4083249702234752,
+     "first_step": 2110.690032997809,
+     "warmup": 425.18750299859676
+    }
+   }
+  ],
+  "model": {
+   "delta_s": 0.018743175462920432,
+   "mtbf_s": 380.77947640419006,
+   "restart_s": 5.8331683703831265,
+   "interval_s": 32.6899910754609,
+   "durable_s": 0.35771751403808594,
+   "spec_form": {
+    "goodput": 0.9411825229355297,
+    "overhead_ckpt": 0.0005733612902999597,
+    "overhead_lost": 0.04292509589035874,
+    "overhead_restart": 0.015319019883811518,
+    "t_opt_s": 3.7780991355237634,
+    "goodput_at_t_opt": 0.9747589665370916
+   },
+   "with_durable_lag": {
+    "goodput": 0.9402430880757098,
+    "overhead_ckpt": 0.0005733612902999597,
+    "overhead_lost": 0.043864530750178696,
+    "overhead_restart": 0.015319019883811518,
+    "t_opt_s": 3.7780991355237634,
+    "goodput_at_t_opt": 0.9738195316772716
+   },
+   "measured_lost_per_failure_s": 19.40475733600345,
+   "model_lost_per_failure_s": 16.34499553773045
+  }
+ },
+ "checks": {
+  "finished": true,
+  "every_fault_kind_recovered": true,
+  "no_failed_recovery": true,
+  "batch_hash_match": true,
+  "checkpoints_verify": true,
+  "no_survivors": true
+ },
+ "ok": true
+}

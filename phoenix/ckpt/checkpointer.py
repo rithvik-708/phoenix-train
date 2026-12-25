@@ -44,7 +44,7 @@ from phoenix.ckpt.state import (
     rng_state,
     set_rng_state,
 )
-from phoenix.fsutil import fsync_dir
+from phoenix.fsutil import check_disk_fault, fsync_dir
 
 # Named points where a test can inject a crash (fault=lambda p: os._exit(1) if p == ...).
 FAULT_POINTS = (
@@ -67,6 +67,9 @@ class SaveStats:
     bytes_written: int  # by this rank
     wait_ms: float = 0.0  # async: backpressure, waiting for the previous save to finish
     skipped: bool = False  # async, backpressure="skip": the previous save was still running
+    # Why the save failed (on any rank: every rank reports the same), or None. Sync only; an
+    # async failure arrives later through AsyncCheckpointer.take_finished().
+    failed: str | None = None
 
 
 @dataclass
@@ -76,6 +79,8 @@ class LoadResult:
     state: dict[str, Any]  # the manifest's JSON state section (loader, scheduler, ...)
     skipped: list[str] = field(default_factory=list)  # reasons newer checkpoints were rejected
     load_ms: float = 0.0
+    read_ms: float = 0.0  # manifests + chunk reads + checksums, rejected candidates included
+    reshard_ms: float = 0.0  # planning the target rows and copying them into the local shards
     saved_world_size: int = 0
     bytes_read: int = 0  # by this rank: every chunk overlapping a target, read whole to verify
     bytes_needed: int = 0  # by this rank: the target rows alone
@@ -168,7 +173,33 @@ class Checkpointer:
         t1 = time.perf_counter()
         step_dir = self.root / fmt.step_dir_name(step)
         self._prepare_dir(step_dir)
-        record = self.persist(snap, step_dir)
+        # A failed write (a full disk) must not leave the other ranks waiting in the commit's
+        # gather: every rank agrees on success first, and a failed save is dropped whole.
+        record: dict[str, Any] | None = None
+        error = ""
+        try:
+            record = self.persist(snap, step_dir)
+        except OSError as e:
+            error = f"rank {self.rank}: {type(e).__name__}: {e}"
+        if not self._all_ok(not error):
+            reasons = [r for r in self._gather(error) if r]
+            why = "; ".join(reasons)
+            self._log(f"save of step {step} failed, checkpoint dropped: {why}")
+            if self.rank == 0:
+                shutil.rmtree(step_dir, ignore_errors=True)
+            self._barrier()
+            t3 = time.perf_counter()
+            return SaveStats(
+                step=step,
+                path=step_dir,
+                blocking_ms=(t3 - t0) * 1e3,
+                snapshot_ms=(t1 - t0) * 1e3,
+                persist_ms=(t3 - t1) * 1e3,
+                commit_ms=0.0,
+                bytes_written=0,
+                failed=why,
+            )
+        assert record is not None
         t2 = time.perf_counter()
         self.commit(step_dir, record, full_state, config_hash)
         t3 = time.perf_counter()
@@ -254,6 +285,7 @@ class Checkpointer:
                 host = next(written)
                 data = fmt.tensor_bytes(host)
                 start = fmt.align_up(offset)
+                check_disk_fault()
                 if start > offset:
                     f.write(b"\0" * (start - offset))
                 f.write(data)
@@ -328,7 +360,9 @@ class Checkpointer:
             if not steps:
                 raise FileNotFoundError(f"no committed checkpoint at step {step} in {self.root}")
         skipped: list[str] = []
+        read_s = 0.0
         for s in steps:
+            tr = time.perf_counter()
             step_dir = self.root / fmt.step_dir_name(s)
             manifest: dict[str, Any] | None = None
             tensors: dict[str, torch.Tensor] = {}
@@ -344,25 +378,34 @@ class Checkpointer:
                 reason = f"{type(e).__name__}: {e}"
             if manifest is not None:
                 self._check_compatible(manifest, config_hash)
+                tp = time.perf_counter()
                 targets = self._targets(manifest, model)
+                plan_s = time.perf_counter() - tp
+                tr += plan_s  # planning is reshard work, not reading
                 try:
                     tensors = self._read_rank(step_dir, manifest, targets, io)
                 except Exception as e:
                     reason = f"{type(e).__name__}: {e}"
-            if not self._all_ok(not reason):
+            ok = self._all_ok(not reason)
+            read_s += time.perf_counter() - tr
+            if not ok:
                 why = reason or "another rank failed to read it"
                 self._log(f"skipping {step_dir.name}: {why}")
                 skipped.append(f"{step_dir.name}: {why}")
                 continue
             assert manifest is not None
+            ta = time.perf_counter()
             self._apply(manifest, tensors, model, opt, sched)
             self._barrier()
+            reshard_s = plan_s + time.perf_counter() - ta
             return LoadResult(
                 step=manifest["step"],
                 path=step_dir,
                 state=manifest["state"],
                 skipped=skipped,
                 load_ms=(time.perf_counter() - t0) * 1e3,
+                read_ms=read_s * 1e3,
+                reshard_ms=reshard_s * 1e3,
                 saved_world_size=manifest["world_size"],
                 bytes_read=io["read"],
                 bytes_needed=io["needed"],

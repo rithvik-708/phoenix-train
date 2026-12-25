@@ -479,11 +479,260 @@ little about GPUs, where the snapshot is a device-to-host copy over PCIe; week 7
 - **Ablation switches**: only `ckpt.mode` (sync/async) and `ckpt.dedup` can be toggled. SPEC
   §5's turn-on-one-at-a-time study also needs pinning, the side stream and the plan cache to be
   switchable. Week 7.
-- **Metrics gaps** (for week 6's goodput accounting): a save that commits inside `close()` is
-  never logged with its `ckpt_durable_ms`, and abandoned or dead-writer saves go only to stderr.
+- ~~Metrics gaps~~ (closed in week 6): failed saves (abandoned, dead writer, write error) and
+  the final save that commits inside `close()` are now in `events.jsonl` (§5.4).
 - Host RAM: each rank stages its whole shard, so a node needs host RAM equal to the checkpoint
   size. There is no chunked staging fallback yet (SPEC §5 E7).
 - One save in flight: if persisting takes longer than the save interval, block mode turns the
   difference into stall, and skip mode drops saves. Both are logged.
 - The crash tests simulate process death. Power loss (data in the page cache but not on disk)
   is not simulated, though every file and directory is fsynced before the commit point.
+
+## 5. Fault tolerance and chaos (week 6)
+
+Code: `phoenix/ft/supervisor.py` (`phoenix-run`), `phoenix/ft/heartbeat.py` (heartbeat and
+watchdog), `phoenix/ft/events.py` (the run's event log), `phoenix/chaos/` (fault schedule,
+injector, goodput accounting, and the chaos runner with its checks). The design started from a
+spike on torchrun and gloo behaviour: [docs/notes/ft-spike.md](docs/notes/ft-spike.md).
+
+### 5.1 Supervisor (a deviation from SPEC §3.4)
+
+The spec restarts the group through `torchrun --max-restarts=M`. `phoenix-run` instead runs
+one `torchrun --standalone --max-restarts=M` per *attempt*, M = 0 by default. When an attempt
+fails it SIGKILLs whatever is left of it and launches the next. The trainer always starts with
+`--resume auto`, so it lands on the newest valid checkpoint and reshards it if W changed.
+Restarting from outside gives three things torchrun's in-place restart can't:
+
+- **A different W.** A failure "made progress" if `LATEST` moved during the attempt. After
+  `--permanent-after` (3) failures in a row without progress, the failure counts as permanent:
+  a GPU that keeps killing its rank. The next attempt then runs at W−1, down to `--min-nproc`.
+  The chaos harness can also ask for a W directly (the lost-GPU fault).
+- **Per-attempt accounting.** Each attempt gets its own launch time, log
+  (`<out>/logs/attempt<N>.log`) and pid directory. The restart-time breakdown (§5.4) and the
+  injector (§5.5) both need these.
+- **Prompt cleanup.** torchrun puts each worker in its own session and stops it with SIGTERM
+  plus a 30 s grace period. A SIGSTOPped worker ignores the SIGTERM, so it would hold up the
+  restart for the full 30 s. Ranks write `rank<r>.pid`, and the supervisor kills them by pid
+  (after checking `/proc/<pid>/cmdline`), never by pattern. Checkpoint writers die with their
+  rank through `PR_SET_PDEATHSIG`.
+
+`--torchrun-restarts M` still passes through. Attempt ids then get a `.N` suffix (`3.1`).
+In-place restarts work; this was checked once by hand, not in CI: a SIGKILLed rank, torchrun
+restarted the group, it resumed from step 8 and finished all 24 steps. Goodput totals stay
+right, since lost work comes from the step records. But the per-failure breakdown and the
+chaos verdicts key on the supervisor's `exit` events, so they don't see an in-place restart,
+and its `spawn` phase is unknown. Chaos runs keep the default of 0.
+
+### 5.2 Hang detection (a deviation from SPEC §3.4)
+
+Every rank writes `{step, pid, host}` to `phoenix/<attempt>/hb/<rank>` in the rendezvous
+TCPStore after every step. torchrun's agent hosts that store, so it survives any worker
+stopping. A watchdog thread on **every** rank reads all the keys each `ft.watchdog_interval_s`
+(1 s). It treats a rank as silent once that rank's value hasn't *changed* for
+`ft.hang_timeout_s`, measured on the watcher's own monotonic clock so hosts' clocks never need
+to agree. A store that can't be reached counts as "no change". On a hang the watchdog:
+1. writes `hang_detected` to the event log;
+2. SIGKILLs the silent ranks on its own host (that saves torchrun's 30 s grace for a stopped
+   process);
+3. exits with code 86.
+
+The order matters. Every healthy rank's watchdog fires within the same poll interval and
+kills the others, so a report written after the kill can be lost (POSTMORTEM).
+
+- **Why every rank, not only rank 0 (the spec's wording):** a SIGSTOPped rank 0 freezes its
+  own watchdog thread, and nothing else would notice. The CI smoke test stops rank 0 on
+  purpose.
+- **Why not just the process-group timeout:** gloo does raise at the timeout (measured: exactly
+  15.0 s with a 15 s timeout), but that timeout also bounds legitimately slow collectives, and
+  the default is 10 minutes. Both are kept: the trainer's `--timeout-s` (120 s in chaos runs)
+  covers what the watchdog doesn't see (below).
+- **Arming:** the watchdog arms only after every rank has beaten once, and it stops when `fit()`
+  returns. Startup, checkpoint loading and the final save inside `close()` take as long as they
+  take. The cost: a hang *during startup or loading* is caught only by the process-group
+  timeout. `hang_timeout_s` must exceed the slowest step plus a blocking save (or a
+  backpressure wait). The default is 300 s; chaos runs use 4–10 s on CPU.
+- Silence doesn't identify the culprit. In a real hang every rank stops beating, because the
+  healthy ones wait in a collective. The watchdog doesn't need a culprit: the whole group
+  restarts anyway.
+
+### 5.3 A failed save never stops training
+
+A checkpoint that can't be written is an alert, not a crash. **Sync:** `persist()` errors are
+caught, all ranks agree with one `all_reduce(MIN)` (before, one rank's ENOSPC would have left
+the others waiting in the commit's gather), rank 0 deletes the step dir, and `save()` returns
+`SaveStats.failed` with every rank's reason. **Async:** the writer reports `error`, a
+non-coordinator writes `rank{r}.failed` (created first, then filled, so an empty marker on a
+full disk still counts), and rank 0's writer abandons. New this week: rank 0's writer also
+deletes the abandoned in-flight dir right away, not at the next commit's retention, because
+on a full disk there may never be a next commit. One race remains: a writer that *starts*
+its save after rank 0 has given up recreates the dir for its marker. That litter holds no data,
+and the next commit's retention removes it (`test_ft_diskfull.py` checks both).
+
+**Disk full, two ways:**
+
+- **Injected:** while the file named by `PHOENIX_CHAOS_ENOSPC` exists, every checkpoint data
+  write raises `ENOSPC`. This runs anywhere. The chaos runner sets the variable; outside a chaos
+  run it costs one dict lookup per 4 MiB write.
+- **Real:** a 64 MiB tmpfs, filled with a filler file (`test_real_full_tmpfs`). It needs a
+  mount, so it runs in CI, which mounts it with sudo, and is skipped on the laptop, where
+  unprivileged user namespaces are blocked. The staging buffers in `/dev/shm` are never filled.
+
+### 5.4 Events and the restart-time breakdown
+
+`<out>/events.jsonl` is one JSON object per line, appended with a single `O_APPEND` write by
+the supervisor (`launch`, `exit` with `latest`, `world_size_change`, `give_up`), rank 0
+(`startup`, `ckpt_committed`, `finished`), any rank (`ckpt_failed`, `hang_detected`) and the
+injector (`fault`, `diskfull_end`). Every step record in `metrics.jsonl` now carries `t` (unix
+time) and `attempt`. Goodput accounting is a pure function of these two files.
+
+Restart time R, by phase (`startup.phases_ms`, rank 0's view, plus the accounting):
+
+| Phase | Measured as |
+|---|---|
+| detect | fault injected → supervisor sees the attempt exit (a hang: ≈ `hang_timeout_s`) |
+| relaunch | exit → next `torchrun` launched |
+| spawn | launch → trainer process created (torchrun startup, agent rendezvous, exec); the process start time comes from `/proc/self/stat` |
+| import | process start → trainer module imported (mostly `import torch`) |
+| rendezvous | `init_process_group` + device mesh (gloo has no separate communicator init) |
+| build | model init + `fully_shard`, optimizer, loader |
+| ckpt_read | manifests, chunk reads, checksums, rejected candidates included (`LoadResult.read_ms`) |
+| reshard | target planning + copying rows into the local shards (`LoadResult.reshard_ms`) |
+| data_seek | `loader.load_state_dict` (two integers: microseconds) |
+| first_step / warmup | first step of the attempt, and its excess over the median of the next ten (`torch.compile` lands here on GPU) |
+
+### 5.5 Chaos harness
+
+`python -m phoenix.chaos.run` runs the supervisor in a thread and injects faults by pid:
+
+| Fault | Injected as | Checked afterwards |
+|---|---|---|
+| crash | SIGKILL a random rank | the attempt failed; the next resumed from exactly the `LATEST` at exit |
+| hang | SIGSTOP a rank (the first hang stops rank 0) | a `hang_detected` within `hang_timeout_s` + 2 polls + 3 s; then the same resume check |
+| writer | SIGKILL a rank's writer once its in-flight `rank{r}.bin.tmp` reaches a random byte offset (1 ms polling) | that rank reports `writer_died`; no restart; a later save commits |
+| corrupt | flip one byte inside a non-empty chunk of the newest committed checkpoint (never in alignment padding, where no checksum would see it), then SIGKILL a rank | the restart skipped that step with a checksum reason and resumed from the one before |
+| diskfull | the ENOSPC flag for 1.5 save intervals + 2 s | ≥ 1 `ckpt_failed` with ENOSPC, no restart, a save commits after the window |
+| lose_gpu | ask the supervisor for W−1 (back to full W at `--min-nproc`), then SIGKILL a rank | the restart ran at the new W and resumed from `LATEST` (resharded) |
+
+- **Schedule:** arrivals follow a seeded Poisson process (mean gap `--mtbf-s`). Kinds are dealt
+  from a reshuffled deck, so every kind appears once per six faults; a plain random choice
+  could leave a kind out of a 30-minute run.
+- **Deferral:** a fault that comes due while the job is restarting waits until every rank of
+  the new attempt has logged a step. Compound failures are real, but each fault here should
+  test one recovery path.
+- **Run-level checks:**
+  - the run finishes every step;
+  - every fault kind recovered at least once, and no recovery failed;
+  - **every step record of every attempt has the `batch_hash` the uninterrupted run would**,
+    computed from the data order alone;
+  - every checkpoint left on disk passes its checksums;
+  - no trainer or writer process outlives the run (found by the `PHOENIX_EVENTS` path in its
+    environment).
+
+Writer-kill resolution: a `tiny` rank file is written in milliseconds, so the 1 ms poll usually
+fires during the fsync, not at the exact byte. The event records `bytes_at_kill`, plus
+`mid_persist` (whether the tmp file still existed). If the kill lands just after the rename,
+the verdict only requires that training carried on.
+
+### 5.6 Goodput accounting (`phoenix/chaos/goodput.py`)
+
+`goodput = Σ(step time of the last computation of each step) / wall time`. A failure throws
+away the steps after the checkpoint the next attempt resumes from, and those get computed
+again. So per step number, only the record of the attempt that computed it last is useful
+work; every other record is lost work. The rest of the wall time is blocking checkpoint time
+plus downtime. Model, from the run's own measurements:
+
+    overhead ≈ δ/T + T/(2·MTBF) + R/MTBF,   T_opt = √(2·δ·MTBF)
+
+- δ: mean blocking save time.
+- T: `ckpt.every` × median step time + δ.
+- MTBF: wall time / restarts. Writer and disk-full faults don't restart, so they don't count.
+- R: mean fault-to-resumed-training downtime.
+
+With async saves a checkpoint becomes recoverable only once it commits, so lost work is closer
+to T/2 + L, where L is the time-to-durable; the report gives both forms. Useful time is
+measured as it happened, so after a lost GPU the slower W−1 steps count at their own speed; it
+isn't normalized to full-W throughput.
+
+### 5.7 Measured (laptop CPU; not a published claim)
+
+`make chaos` ran on an i7-13620H laptop CPU: `tiny`, W=3 (min 2), async saves every 20 steps,
+`hang_timeout_s` 10 s, seed 0. Faults were injected for 30 minutes at an MTBF of 150 s, then
+training ran on to step 1600 undisturbed. Full report: `results/cpu-laptop/chaos_30min.json`.
+
+| | |
+|---|---|
+| Wall time | 2665 s (44 min: 30 min of faults, then the rest of the training) |
+| Faults | 11 injected, 0 deferred: corrupt ×2, crash ×2, writer ×2, disk full ×2, hang ×2, lost GPU ×1 (W 3 → 2). **All 11 recovered as required** |
+| Restarts | 7; the writer and disk-full faults never stopped training |
+| Data | **1689/1689** step records (every attempt's, lost ones included) have the expected `batch_hash` |
+| Checkpoints | every one left on disk passes its checksums; no trainer or writer outlived the run |
+| Goodput | **0.930**: useful 2478 s; lost (recomputed) 136 s; blocking saves 1.5 s; downtime 50 s |
+| Young/Daly | δ = 19 ms, MTBF = 381 s, R = 5.8 s, T = 32.7 s → predicted **0.941** (0.940 with the 0.36 s durable lag); T_opt = 3.8 s |
+
+Restart time by phase (ms, medians over the 7 restarts; detection from the fault itself):
+
+| detect: crash / hang | spawn | import | rendezvous | build | ckpt read | reshard | seek | first-step warmup |
+|---|---|---|---|---|---|---|---|---|
+| ~340 / ~10,400 | 950 | 1210 | 4 | 350 | 43 | 31 | 0 | 410 |
+
+Reading it:
+- On `tiny`, restart time is mostly Python and torch startup: spawn plus import is 2.2 s of
+  the ~2.9 s from a crash to training again. Loading the checkpoint, resharding included, is
+  under 0.1 s. It roughly doubles after a corrupt checkpoint, because a second candidate is read. A
+  hang adds its 10 s detection timeout.
+- **Why measured is 1.1 points below predicted.** Lost work averaged 19.4 s per failure against
+  the model's T/2 = 16.3 s, and the excess is by design. A corrupt checkpoint makes the restart
+  fall back one more interval (29 s and 45 s lost, against 4–23 s for the other faults). After the lost
+  GPU, every recomputed step also ran at W=2's slower pace.
+- **The model's optimum is T_opt = 3.8 s** (about every 2 steps), because async saves block for
+  only 19 ms. It predicts 0.975 there, against 0.941 at T = 32.7 s. This run checks that the
+  accounting is consistent, not that optimum: measuring goodput as a function of T is SPEC E4,
+  on the GPU node.
+
+The CI-sized smoke run (`test_chaos_smoke.py`, small model, W=2, each kind once, 8 s apart)
+passes the same checks in about 80 s.
+
+### 5.8 Tests and what they discriminate
+
+- `test_ft_unit.py` (no processes):
+  - the Poisson schedule's rate and spread, and the deck dealing every kind;
+  - the silence tracker: arming, and an unreachable store counting as silence;
+  - the watchdog against a fake store;
+  - events with a torn line; the ENOSPC hook; the `ft` config staying out of the hash;
+  - Young/Daly against hand numbers, and T_opt as the model's optimum;
+  - goodput, lost work, downtime and warmup on a hand-built two-attempt run;
+  - the verdicts;
+  - the injector refusing a W=1 hang, and leaving W alone when a lost-GPU injection fails.
+- `test_ft_supervisor.py` (torchrun, small model):
+  - **a SIGKILLed rank recovers bitwise**: every step's loss equals an uninterrupted run's;
+  - **a SIGSTOPped rank 0 at W=3** is reported by another rank's watchdog within the timeout.
+    Against the old kill-then-report order this test fails 2 runs out of 3;
+  - repeated failures without progress shrink W from 3 to 2, then the supervisor gives up.
+- `test_ft_diskfull.py`: injected ENOSPC with sync and async saves. Every rank sees the failure,
+  `LATEST` and the committed set don't change, no step dir is left behind, any in-flight litter
+  holds no data and is gone after the next commit, and the next save commits and loads. It found
+  the in-flight dir race (POSTMORTEM). The real-tmpfs variant runs in CI.
+- `test_chaos_smoke.py`: the chaos runner itself, with every kind once on the small model at
+  W=2. All run-level checks must pass. This run found the injector killing an idle writer
+  (POSTMORTEM).
+
+### 5.9 Not verified yet, and known limits
+
+- **Single node.** The watchdog kills silent ranks only on its own host; on several nodes a
+  stopped remote rank is left to torchrun's agent there. Pidfiles, the injector and the
+  survivor check all assume one host.
+- **NCCL hangs are not tested.** gloo on CPU stands in. On the GPU node, set
+  `TORCH_NCCL_ASYNC_ERROR_HANDLING=1` and repeat the hang test; a rank stuck *inside* a CUDA
+  kernel still beats until the kernel blocks the host.
+- **Not watched:** startup, checkpoint loading and the final save in `close()` are covered
+  only by the process-group timeout. A W=1 job has no peer to notice a stopped rank: the
+  injector refuses that case, and real single-process jobs aren't protected.
+- **Disk full on the laptop is injected, not real.** The real-tmpfs test runs only in CI.
+- Writer kills land at 4 MiB / 1 ms resolution: on `tiny` usually inside the fsync, not at
+  the exact byte.
+- **A whole-node stall looks like a hang.** One appeared during an OOM (POSTMORTEM), and
+  restarting was the right call, but `hang_timeout_s` has to exceed any stall you would rather
+  wait out.
+- Compressed time: MTBF of minutes on a model whose steps take a second. The Young/Daly
+  comparison is about whether the accounting is internally consistent, not about a real
+  cluster's numbers. The week-7 GPU run sweeps T (SPEC E4).

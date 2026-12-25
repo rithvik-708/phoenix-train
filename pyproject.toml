@@ -11,6 +11,9 @@ dependencies = [
     "xxhash>=3.4",
 ]
 
+[project.scripts]
+phoenix-run = "phoenix.ft.supervisor:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

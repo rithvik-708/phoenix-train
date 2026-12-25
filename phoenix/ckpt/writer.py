@@ -28,10 +28,12 @@ The writer exits when stdin closes, and the kernel kills it if the trainer dies
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import json
 import mmap
 import os
+import shutil
 import signal
 import sys
 import time
@@ -40,7 +42,7 @@ from typing import Any
 
 from phoenix.ckpt import commit as cm
 from phoenix.ckpt import format as fmt
-from phoenix.fsutil import atomic_write_bytes, fsync_dir
+from phoenix.fsutil import atomic_write_bytes, check_disk_fault, fsync_dir
 
 PIECE = 4 << 20  # write granularity; kill_at_byte faults land inside a piece
 
@@ -71,6 +73,14 @@ def failed_name(rank: int) -> str:
 
 def _log(rank: int, msg: str) -> None:
     print(f"[ckpt writer{rank}] {msg}", file=sys.stderr, flush=True)
+
+
+def _discard(d: Path) -> None:
+    """Delete an in-flight dir rank 0 gave up on. Other ranks' writers may still be writing
+    into it; their open files stay valid and their record write then fails, which they report.
+    A writer that only starts afterwards recreates the dir; the next commit's retention pass
+    removes that."""
+    shutil.rmtree(d, ignore_errors=True)
 
 
 def _set_pdeathsig(ppid: int) -> None:
@@ -112,6 +122,7 @@ class Writer:
                     f.write(self.buf[pos:kill_at])
                     f.flush()
                     os._exit(FAULT_EXIT)
+                check_disk_fault()
                 f.write(self.buf[pos:end])
                 pos = end
             if kill_at is not None and kill_at == total:
@@ -156,6 +167,7 @@ class Writer:
         got = self.wait_records(d, co["world_size"], co["timeout_s"])
         if isinstance(got, str):
             _log(self.rank, f"abandoning step {job['step']} (seq {job['seq']}): {got}")
+            _discard(d)
             return "abandoned"
         self.point(fault, "before_manifest")
         manifest = cm.build_manifest(got, co["state"], co["config_hash"], co["world_size"])
@@ -218,12 +230,20 @@ class Writer:
                 self.reply(self.save(msg))
             except Exception as e:  # report, mark the save failed, keep serving
                 _log(self.rank, f"save seq {msg.get('seq')} failed: {type(e).__name__}: {e}")
-                try:
-                    d = Path(msg["dir"])
-                    d.mkdir(parents=True, exist_ok=True)
-                    (d / failed_name(self.rank)).write_text(f"writer error: {e}\n")
-                except OSError:
-                    pass
+                d = Path(msg["dir"])
+                # A real ENOSPC fails mid-write: give the partial rank file's space back now.
+                if self.plan is not None:
+                    (d / (self.plan["file"] + ".tmp")).unlink(missing_ok=True)
+                if msg.get("coord"):
+                    # Nobody else commits this save: free its space now, not at the next
+                    # commit's retention pass (on a full disk there may never be one).
+                    _discard(d)
+                else:
+                    # No mkdir: save() made the dir, so if it is gone rank 0 already gave up
+                    # and removed it, and recreating it would only leave litter behind.
+                    # Created first, then filled: on a full disk an empty marker still counts.
+                    with contextlib.suppress(OSError):
+                        (d / failed_name(self.rank)).write_text(f"writer error: {e}\n")
                 self.reply(
                     {
                         "op": "done",

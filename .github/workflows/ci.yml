@@ -17,6 +17,13 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen
+      # A real full disk for tests/test_ft_diskfull.py (the laptop can't mount one unprivileged).
+      - name: Mount a 64 MiB tmpfs
+        run: |
+          sudo mkdir -p /mnt/phoenix-tmpfs
+          sudo mount -t tmpfs -o size=64m tmpfs /mnt/phoenix-tmpfs
+          sudo chown "$(id -u):$(id -g)" /mnt/phoenix-tmpfs
+          echo "PHOENIX_TMPFS_CKPT=/mnt/phoenix-tmpfs" >> "$GITHUB_ENV"
       - run: make lint
       - run: make typecheck
       - run: make test XDIST=auto
