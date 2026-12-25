@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import math
 import os
 import random
@@ -29,6 +30,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
+from phoenix.ckpt.checkpointer import Checkpointer, LoadResult, SaveStats
 from phoenix.data.loader import TokenLoader
 from phoenix.data.shards import DatasetManifest
 from phoenix.train.config import Config, load_config
@@ -182,7 +184,14 @@ def build_loader(cfg: Config, info: DistInfo) -> TokenLoader:
 
 
 class Trainer:
-    def __init__(self, cfg: Config, info: DistInfo, metrics_path: str | Path | None = None):
+    def __init__(
+        self,
+        cfg: Config,
+        info: DistInfo,
+        metrics_path: str | Path | None = None,
+        ckpt_dir: str | Path | None = None,
+        ckpt_fault: Any = None,
+    ):
         self.cfg = cfg
         self.info = info
         set_determinism(cfg.train.deterministic)
@@ -198,6 +207,44 @@ class Trainer:
         dev_name = torch.cuda.get_device_name(info.device) if info.device.type == "cuda" else None
         self.peak = peak_flops_for(dev_name)
         self.fwd_model: Any = torch.compile(self.model) if cfg.train.compile else self.model
+        self.ckpt = (
+            Checkpointer(
+                ckpt_dir,
+                keep=cfg.ckpt.keep,
+                rank=info.rank,
+                world_size=info.world_size,
+                fault=ckpt_fault,
+            )
+            if ckpt_dir is not None
+            else None
+        )
+
+    # ------------------------------------------------------------------ checkpointing
+    def save_checkpoint(self) -> SaveStats:
+        if self.ckpt is None:
+            raise RuntimeError("Trainer was built without ckpt_dir")
+        with nvtx("ckpt/save"):
+            return self.ckpt.save(
+                self.step,
+                self.model,
+                self.opt,
+                self.sched,
+                state={"loader": self.data.state_dict(), "config": self.cfg.to_dict()},
+                config_hash=self.cfg.config_hash(),
+            )
+
+    def resume(self, step: int | None = None) -> LoadResult | None:
+        """Restore model, optimizer, scheduler, RNG, loader position and step from the newest
+        usable checkpoint (or exactly `step`). Returns None, changing nothing, if there is none."""
+        if self.ckpt is None:
+            raise RuntimeError("Trainer was built without ckpt_dir")
+        res = self.ckpt.load(
+            self.model, self.opt, self.sched, config_hash=self.cfg.config_hash(), step=step
+        )
+        if res is not None:
+            self.data.load_state_dict(res.state["loader"])
+            self.step = res.step
+        return res
 
     @staticmethod
     def check_vocab(cfg: Config, manifest: DatasetManifest) -> None:
@@ -236,10 +283,13 @@ class Trainer:
         self.step += 1
         return StepResult(float(loss_mean), float(grad_norm), batch.hash)
 
-    def fit(self, steps: int) -> list[float]:
+    def fit(self, until_step: int) -> list[float]:
+        """Train until self.step == until_step (a resumed run continues to the same target).
+        Returns the losses of the steps run by this call."""
         losses = []
         tokens_per_step = self.cfg.train.global_batch_seqs * self.cfg.train.seq_len
-        for _ in range(steps):
+        every = self.cfg.ckpt.every if self.ckpt is not None else 0
+        while self.step < until_step:
             lr = self.sched.get_last_lr()[0]
             t0 = time.perf_counter()
             res = self.train_step()
@@ -248,6 +298,9 @@ class Trainer:
             dt = time.perf_counter() - t0
             tps = tokens_per_step / dt
             losses.append(res.loss)
+            ckpt_ms = None
+            if every and self.step % every == 0:
+                ckpt_ms = self.save_checkpoint().blocking_ms
             if self.step % self.cfg.train.log_every == 0:
                 self.logger.log(
                     {
@@ -258,7 +311,7 @@ class Trainer:
                         "tokens_per_s": tps,
                         "step_time_ms": dt * 1e3,
                         "mfu": mfu(self.n_params, tps, self.info.world_size, self.peak),
-                        "ckpt_blocking_ms": None,
+                        "ckpt_blocking_ms": ckpt_ms,
                         "batch_hash": res.batch_hash,
                     }
                 )
@@ -277,12 +330,30 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--steps", type=int, default=None, help="default: train.total_steps")
     ap.add_argument("--out", default="runs/latest")
     ap.add_argument("--timeout-s", type=float, default=600.0)
+    ap.add_argument("--ckpt-dir", default=None, help="default: <out>/ckpt")
+    ap.add_argument("--ckpt-every", type=int, default=None, help="override ckpt.every")
+    ap.add_argument(
+        "--resume",
+        default="auto",
+        help="auto (newest usable checkpoint, else start fresh), none, or a step number",
+    )
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
+    if args.ckpt_every is not None:
+        cfg = dataclasses.replace(cfg, ckpt=dataclasses.replace(cfg.ckpt, every=args.ckpt_every))
     info = init_distributed(args.timeout_s)
     out = Path(args.out)
-    trainer = Trainer(cfg, info, metrics_path=out / "metrics.jsonl")
+    ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else out / "ckpt"
+    trainer = Trainer(cfg, info, metrics_path=out / "metrics.jsonl", ckpt_dir=ckpt_dir)
+    if args.resume != "none":
+        res = trainer.resume(None if args.resume == "auto" else int(args.resume))
+        if res is not None and info.rank == 0:
+            print(
+                f"[phoenix] resumed from {res.path} (step {res.step}) in {res.load_ms:.0f} ms"
+                + (f"; skipped {res.skipped}" if res.skipped else ""),
+                flush=True,
+            )
     if info.rank == 0:
         print(
             f"[phoenix] config={cfg.name} hash={cfg.config_hash()[:12]} W={info.world_size} "

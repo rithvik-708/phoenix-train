@@ -6,7 +6,7 @@ RUN_ID ?= tiny-w$(NPROC)
 export CUDA_VISIBLE_DEVICES :=
 export OMP_NUM_THREADS ?= 2
 
-.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6
+.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6 resume-demo
 
 setup:
 	uv sync --frozen
@@ -58,6 +58,9 @@ train-tiny: data-tiny
 	rm -rf runs/$(RUN_ID)  # metrics.jsonl appends; start clean
 	uv run torchrun --standalone --nproc-per-node=$(NPROC) -m phoenix.train.trainer \
 		--config configs/tiny.yaml --steps $(STEPS) --out runs/$(RUN_ID)
+
+resume-demo: data-tiny
+	scripts/resume_demo.sh
 
 spike:
 	OMP_NUM_THREADS=1 uv run python scripts/spike_fsdp2_cpu.py
