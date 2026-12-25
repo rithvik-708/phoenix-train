@@ -1,7 +1,7 @@
 # GPU only (week 7). Needs ~36 GB pinned host RAM per node for checkpoint staging (SPEC §3.1).
 name: 3b
 model:
-  vocab_size: 32000
+  vocab_size: 50257   # GPT-2 BPE (tiktoken); uneven over 3 and 4 ranks
   d_model: 3072
   n_layers: 28
   n_heads: 24
@@ -17,3 +17,8 @@ train:
   total_steps: 5000
   precision: bf16
   deterministic: false
+data:
+  path: data/fineweb-edu-gpt2  # make data
+  block_shards: 4
+  cache_dir: /tmp/phoenix-shard-cache
+  cache_limit_mb: 8192

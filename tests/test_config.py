@@ -1,6 +1,8 @@
 import pytest
 
-from phoenix.train.config import TrainConfig, load_config
+from phoenix.data.shards import DatasetManifest
+from phoenix.train.config import TrainConfig, from_dict, load_config
+from phoenix.train.trainer import Trainer
 
 
 def test_tiny_loads_and_hash_is_stable():
@@ -27,7 +29,34 @@ def test_rejects_batch_that_does_not_split_for_all_world_sizes(gb, mb):
 
 
 def test_rejects_unknown_keys():
-    from phoenix.train.config import from_dict
-
     with pytest.raises(ValueError, match="unknown"):
         from_dict({"train": {"learning_rate": 1.0}})
+
+
+def test_cache_settings_do_not_change_config_hash():
+    base = {"data": {"path": "d", "block_shards": 4}}
+    a = from_dict(base)
+    b = from_dict({"data": {**base["data"], "cache_dir": "/x", "cache_limit_mb": 64.0}})
+    c = from_dict({"data": {**base["data"], "block_shards": 2}})  # changes which data is read
+    assert a.config_hash() == b.config_hash() != c.config_hash()
+
+
+def test_trainer_rejects_dataset_with_larger_vocab(small_dataset):
+    cfg = from_dict(
+        {
+            "model": {
+                "vocab_size": 1024,
+                "d_model": 32,
+                "n_layers": 1,
+                "n_heads": 2,
+                "n_kv_heads": 1,
+                "ffn_hidden": 64,
+                "max_seq_len": 64,
+            },
+            "train": {"seq_len": 64},
+            "data": {"path": str(small_dataset)},
+        }
+    )
+    manifest = DatasetManifest.load(small_dataset)  # vocab 2048 > 1024
+    with pytest.raises(ValueError, match="vocab"):
+        Trainer.check_vocab(cfg, manifest)

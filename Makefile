@@ -6,7 +6,7 @@ RUN_ID ?= tiny-w$(NPROC)
 export CUDA_VISIBLE_DEVICES :=
 export OMP_NUM_THREADS ?= 2
 
-.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean
+.PHONY: setup test test-unit test-dist lint fmt typecheck train-tiny spike check clean data data-tiny data-smoke bench-e6
 
 setup:
 	uv sync --frozen
@@ -32,7 +32,29 @@ typecheck:
 
 check: lint typecheck test
 
-train-tiny:
+DATA_TOKENS ?= 500M
+
+# Synthetic corpus for the tiny config (seconds, offline).
+data-tiny: data/synthetic-tiny/manifest.json
+data/synthetic-tiny/manifest.json:
+	uv run python -m phoenix.data.prep synthetic --out data/synthetic-tiny --tokens 4M \
+		--vocab 8192 --shard-tokens 512K
+
+# Real corpus: FineWeb-Edu (sample-10BT) with GPT-2 BPE. Long download; GPU configs use it.
+data:
+	uv sync --group prep
+	uv run --group prep python -m phoenix.data.prep fineweb-edu --out data/fineweb-edu-gpt2 \
+		--tokens $(DATA_TOKENS)
+
+# Small real-corpus slice to check the pipeline end to end.
+data-smoke:
+	uv run --group prep python -m phoenix.data.prep fineweb-edu --out data/fineweb-edu-smoke \
+		--tokens 20M --shard-tokens 4M
+
+bench-e6: data-tiny
+	uv run python bench/e6_loader.py --data data/synthetic-tiny
+
+train-tiny: data-tiny
 	rm -rf runs/$(RUN_ID)  # metrics.jsonl appends; start clean
 	uv run torchrun --standalone --nproc-per-node=$(NPROC) -m phoenix.train.trainer \
 		--config configs/tiny.yaml --steps $(STEPS) --out runs/$(RUN_ID)

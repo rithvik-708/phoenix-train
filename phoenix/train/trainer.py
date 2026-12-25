@@ -29,7 +29,8 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-from phoenix.data.synthetic import SyntheticDataset, batch_hash, global_batch_ids, rank_slice
+from phoenix.data.loader import TokenLoader
+from phoenix.data.shards import DatasetManifest
 from phoenix.train.config import Config, load_config
 from phoenix.train.metrics import JsonlLogger, mfu, peak_flops_for
 from phoenix.train.model import Transformer, param_count
@@ -155,7 +156,29 @@ def build_optimizer(
 class StepResult:
     loss: float
     grad_norm: float
-    ids: np.ndarray
+    batch_hash: str
+
+
+def build_loader(cfg: Config, info: DistInfo) -> TokenLoader:
+    d, t = cfg.data, cfg.train
+    if d.path is None:
+        raise ValueError("config has no data.path; prepare one with `python -m phoenix.data.prep`")
+    limit = None
+    if d.cache_limit_mb is not None:
+        limit = int(d.cache_limit_mb * 2**20 / info.world_size)  # per-rank share of the node
+    return TokenLoader(
+        d.path,
+        seq_len=t.seq_len,
+        global_batch=t.global_batch_seqs,
+        seed=t.seed,
+        rank=info.rank,
+        world_size=info.world_size,
+        block_shards=d.block_shards,
+        cache_dir=d.cache_dir,
+        cache_limit_bytes=limit,
+        prefetch_blocks=d.prefetch_blocks,
+        verify=d.verify_on_fetch,
+    )
 
 
 class Trainer:
@@ -167,7 +190,8 @@ class Trainer:
         self.model = build_model(cfg, info)
         self.n_params = param_count(self.model)  # DTensor numel is the global count
         self.opt, self.sched = build_optimizer(cfg, self.model)
-        self.data = SyntheticDataset(cfg.train.seed, cfg.model.vocab_size, cfg.train.seq_len)
+        self.data = build_loader(cfg, info)
+        self.check_vocab(cfg, self.data.manifest)
         self.grad_accum = cfg.train.grad_accum(info.world_size)
         self.step = 0
         self.logger = JsonlLogger(metrics_path, enabled=info.rank == 0)
@@ -175,14 +199,19 @@ class Trainer:
         self.peak = peak_flops_for(dev_name)
         self.fwd_model: Any = torch.compile(self.model) if cfg.train.compile else self.model
 
+    @staticmethod
+    def check_vocab(cfg: Config, manifest: DatasetManifest) -> None:
+        if manifest.vocab_size > cfg.model.vocab_size:
+            raise ValueError(
+                f"dataset vocab {manifest.vocab_size} > model vocab {cfg.model.vocab_size} "
+                f"({cfg.data.path}, tokenizer {manifest.tokenizer})"
+            )
+
     def train_step(self) -> StepResult:
         t = self.cfg.train
-        ids = global_batch_ids(t.seed, self.step, t.global_batch_seqs, self.data.num_samples)
-        mine = rank_slice(ids, self.info.rank, self.info.world_size)
+        batch = self.data.next_batch()
         loss_sum = torch.zeros((), device=self.info.device, dtype=torch.float32)
-        mb = t.micro_batch_seqs
-        for i in range(self.grad_accum):
-            x, y = self.data.tokens(mine[i * mb : (i + 1) * mb])
+        for x, y in batch.micro_batches(t.micro_batch_seqs):
             x, y = x.to(self.info.device), y.to(self.info.device)
             # FSDP2 reduce-scatters on every backward; set_requires_gradient_sync could skip it
             # on non-final micro-batches but we keep sync on for bitwise simplicity.
@@ -205,7 +234,7 @@ class Trainer:
         dist.all_reduce(loss_mean, op=dist.ReduceOp.SUM)
         loss_mean /= self.info.world_size
         self.step += 1
-        return StepResult(float(loss_mean), float(grad_norm), ids)
+        return StepResult(float(loss_mean), float(grad_norm), batch.hash)
 
     def fit(self, steps: int) -> list[float]:
         losses = []
@@ -230,7 +259,7 @@ class Trainer:
                         "step_time_ms": dt * 1e3,
                         "mfu": mfu(self.n_params, tps, self.info.world_size, self.peak),
                         "ckpt_blocking_ms": None,
-                        "batch_hash": batch_hash(res.ids),
+                        "batch_hash": res.batch_hash,
                     }
                 )
             if self.info.rank == 0 and self.step % 10 == 0:
@@ -239,6 +268,7 @@ class Trainer:
 
     def close(self) -> None:
         self.logger.close()
+        self.data.close()
 
 
 def main(argv: list[str] | None = None) -> None:

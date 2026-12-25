@@ -24,9 +24,16 @@ SMALL_MODEL = {
 }
 
 
-def small_config(**train: Any) -> Config:
+def small_config(data_path: str, data: dict[str, Any] | None = None, **train: Any) -> Config:
     base = {"seq_len": 64, "global_batch_seqs": 24, "micro_batch_seqs": 2, "warmup_steps": 5}
-    return from_dict({"name": "test-small", "model": SMALL_MODEL, "train": {**base, **train}})
+    return from_dict(
+        {
+            "name": "test-small",
+            "model": SMALL_MODEL,
+            "train": {**base, **train},
+            "data": {"path": data_path, "block_shards": 2, **(data or {})},
+        }
+    )
 
 
 def free_port() -> int:

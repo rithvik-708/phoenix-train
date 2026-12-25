@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml/badge.svg)](https://github.com/rithvik-708/phoenix-train/actions/workflows/ci.yml)
 
-> **Status: work in progress (week 1 of 8).** No performance claims yet. Every number in this README
+> **Status: work in progress (week 2 of 8).** No performance claims yet. Every number in this README
 > will be measured and linked to raw results in `results/`. The target claim is in [docs/SPEC.md](docs/SPEC.md) §0.
 
 ## What works today
@@ -14,8 +14,13 @@
 - Fixed global batch in sequences, so `grad_accum = global_batch / (W × micro_batch)` and the
   optimization is the same at any world size W. Tested at W = 1, 2, 3, 4: losses agree to 1e-5;
   parameters agree to fp32 noise on ≥ 99.99% of elements (why not 100%: [POSTMORTEM.md](POSTMORTEM.md)).
-- World-size-independent sample order: global step *s* reads the same sample ids for any W.
-  Every step logs `batch_hash = xxh64(sorted ids)` as the proof hook.
+- **Deterministic streaming data loader** ([DESIGN.md §1](DESIGN.md#1-data-deterministic-streaming-loader)):
+  pre-tokenized 128 MB shards with sha256s and an atomic manifest. The global order doesn't depend
+  on world size (two-level shuffle: shards, then a keyed Feistel permutation inside blocks of
+  shards), O(1) seek, and resumable state of two integers `{epoch, samples_consumed}`. Tested:
+  resume at any point equals the uninterrupted stream, including across epoch boundaries and from
+  W=2 to W=3. Every step logs `batch_hash = xxh64(sorted global sample ids)` as the proof hook.
+- Local shard cache with a hard byte limit, verified atomic fills, and background prefetch.
 - Per-step JSONL metrics: step, loss, grad_norm, lr, tokens/s, step time, MFU, `ckpt_blocking_ms`, `batch_hash`.
 
 ## Quickstart (CPU)
@@ -23,7 +28,10 @@
 ```bash
 make setup         # uv sync (CPU torch wheel)
 make check         # ruff, mypy, unit tests, distributed (gloo) tests
+make data-tiny     # synthetic 4M-token corpus (seconds, offline)
 make train-tiny    # 2 gloo ranks, 50 steps -> runs/tiny-w2/metrics.jsonl
+make data          # FineWeb-Edu, GPT-2 BPE, 500M tokens (long download; GPU configs use it)
+make bench-e6      # loader throughput, seek time, cache sweep
 make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 ```
 
@@ -32,7 +40,7 @@ make spike         # prints FSDP2 shard shapes for W = 2, 3, 4
 | Week | Deliverable |
 |---|---|
 | 1 ✅ | Trainer (`tiny`, FSDP2 on gloo), JSONL metrics, CI skeleton |
-| 2 | Data prep + deterministic streaming loader with 2-integer resumable state |
+| 2 ✅ | Data prep + deterministic streaming loader with 2-integer resumable state |
 | 3 | Sync checkpointer: manifest, two-phase commit, RNG/loader state, **bitwise resume test** |
 | 4 | Load-time resharding of uneven FSDP shards (all W→W′ in {1,2,3,4}²) |
 | 5 | Async: pinned staging, side stream, writer process, plan cache, dedup |
@@ -48,5 +56,6 @@ framework: the trainer is deliberately minimal and the infrastructure is the pro
 ## Docs
 
 - [docs/SPEC.md](docs/SPEC.md): full project spec
+- [DESIGN.md](DESIGN.md): formats, order, state and cache design
 - [docs/notes/fsdp2-sharding.md](docs/notes/fsdp2-sharding.md): observed FSDP2 dim-0 sharding (uneven and empty shards)
 - [POSTMORTEM.md](POSTMORTEM.md): what broke during development and why

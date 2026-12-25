@@ -2,6 +2,33 @@
 
 Real problems hit during development, newest first.
 
+## 2026-12-25: FineWeb-Edu prep "failed" after it had succeeded
+
+**Symptom.** `make data-smoke` exited with code 134 (SIGABRT), and a second run with code 139,
+after printing its summary. The dataset directory, manifest included, was complete.
+
+**Cause.** `Fatal Python error: PyGILState_Release: thread state ... must be current when
+releasing` at interpreter teardown. Hugging Face `datasets` streaming leaves fsspec/pyarrow
+background threads alive, and they crash during finalization. Our code had already finished;
+the manifest was fsynced and renamed.
+
+**Fix.** After a successful fineweb prep: flush stdout/stderr and `os._exit(0)`. This is safe
+only because the manifest-last protocol makes "manifest exists" equal to "dataset complete".
+A crash at *any* point leaves either no manifest or a complete dataset. Two independent 2M-token
+runs then produced the same `dataset_id`.
+
+## 2026-12-25: cache-limit test crashed while listing the cache directory
+
+**Symptom.** `test_cache_never_exceeds_limit` failed with `FileNotFoundError` on a
+`shard_00008.bin.part` file.
+
+**Cause.** The helper that sums on-disk bytes listed the directory and then `stat`ed each file.
+Meanwhile the prefetch thread renamed the `.part` file to its final name. The cache itself was
+correct; the measurement raced it.
+
+**Fix.** Skip files that vanish between listing and `stat`. The in-flight `.part` bytes are
+already counted in the reservation, so "on disk ≤ limit" still holds. Ran 3× clean.
+
 ## 2026-12-24: W=3 run "diverges" from W=1 in one embedding element
 
 **Symptom.** `test_same_optimization_at_any_world_size` failed on `tok_emb.weight` at W=3. Losses
