@@ -24,7 +24,8 @@ def test_two_rank_run_converges_through_cached_loader(tmp_path, small_dataset):
     run_distributed(_worker, 2, str(out), str(small_dataset), str(tmp_path / "cache"))
     res = torch.load(out)
     losses = res["losses"]
-    assert sorted(p.name for p in (tmp_path / "cache").iterdir()) == ["rank0", "rank1"]
+    (ns,) = list((tmp_path / "cache").iterdir())  # <dataset_id>/
+    assert sorted(p.name for p in ns.iterdir()) == ["rank0", "rank1"]
     assert res["hit_rate"] > 0.5
     first, last = sum(losses[:3]) / 3, sum(losses[-3:]) / 3
     assert all(map(lambda x: x == x, losses)), "NaN loss"

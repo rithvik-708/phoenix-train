@@ -52,7 +52,7 @@ def test_restart_adopts_complete_shards_and_drops_partials(small_dataset, tmp_pa
     ld = loader(small_dataset, tmp_path / "c")
     ld.next_batch()
     ld.close()
-    rank_dir = tmp_path / "c" / "rank0"
+    rank_dir = next((tmp_path / "c").iterdir()) / "rank0"
     (rank_dir / "shard_00009.bin.part").write_bytes(b"junk")
     (rank_dir / "shard_00003.bin").write_bytes(b"truncated")  # wrong size: dropped
     ld2 = loader(small_dataset, tmp_path / "c")
@@ -114,4 +114,63 @@ def test_two_ranks_use_separate_dirs_and_split_nothing_else(small_dataset, tmp_p
         assert np.array_equal(batches[0].global_ids, batches[1].global_ids)
     for ld in lds:
         ld.close()
-    assert sorted(p.name for p in (tmp_path / "c").iterdir()) == ["rank0", "rank1"]
+    (ns,) = list((tmp_path / "c").iterdir())
+    assert ns.name == DatasetManifest.load(small_dataset).dataset_id
+    assert sorted(p.name for p in ns.iterdir()) == ["rank0", "rank1"]
+
+
+def test_reused_cache_dir_never_serves_another_datasets_shards(tmp_path):
+    """Same shard names and sizes, different tokens: the cache must not mix them up."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    prep_synthetic(a, 60_000, 512, seed=1, shard_tokens=8192)
+    prep_synthetic(b, 60_000, 512, seed=2, shard_tokens=8192)
+    ma, mb = DatasetManifest.load(a), DatasetManifest.load(b)
+    # All full shards collide on (name, size); only the ragged last shard differs.
+    same = [(s.name, s.nbytes) for s in ma.shards[:-1]]
+    assert same == [(s.name, s.nbytes) for s in mb.shards[:-1]] and len(same) >= 6
+    assert ma.dataset_id != mb.dataset_id
+    cache = tmp_path / "shared-cache"
+    la = loader(a, cache, prefetch_blocks=8)
+    for _ in range(20):
+        la.next_batch()
+    la.close()
+    lb = loader(b, cache)
+    direct = loader(b, None)
+    for _ in range(20):
+        x, ref = lb.next_batch(), direct.next_batch()
+        assert np.array_equal(x.inputs.numpy(), ref.inputs.numpy())
+    lb.close()
+
+
+def test_hit_rate_counts_shard_loads_not_reads(small_dataset, tmp_path):
+    m = DatasetManifest.load(small_dataset)
+    cache = ShardCache(m, small_dataset, tmp_path / "c", limit_bytes=10**8, prefetch=False)
+    for _ in range(5):
+        cache.get(0)
+    st = cache.stats
+    assert (st.misses, st.hits, st.reuses) == (1, 0, 4)
+    assert st.hit_rate == 0.0
+    cache.close()
+
+
+@pytest.mark.parametrize("seed", [5, 7, 1234])
+def test_after_the_cold_start_every_shard_load_is_prefetched(small_dataset, tmp_path, seed):
+    """Regression: prefetching block b+1 must not evict block b's shards (POSTMORTEM)."""
+    ld = TokenLoader(
+        small_dataset,
+        seq_len=64,
+        global_batch=24,
+        seed=seed,
+        block_shards=2,
+        cache_dir=tmp_path / "c",
+    )  # limit = floor
+    ld.next_batch()
+    assert ld.cache is not None
+    cold = ld.cache.stats.misses
+    assert cold <= 4  # first batch: one block, or two if it straddles
+    for _ in range(3 * ld.num_samples // 24):
+        ld.next_batch()
+    ld.close()
+    st = ld.cache.stats
+    assert st.misses == cold, st  # three epochs, dozens of block changes: no sync misses
+    assert st.hits + st.waits >= 30, st

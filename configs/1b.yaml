@@ -1,4 +1,4 @@
-# GPU only (week 7). Not run on the laptop.
+# GPU only (week 7). Not run on the laptop. ~1.17B params (TinyLlama shape, GPT-2 vocab).
 name: 1b
 model:
   vocab_size: 50257   # GPT-2 BPE (tiktoken); uneven over 3 and 4 ranks
@@ -20,5 +20,6 @@ train:
 data:
   path: data/fineweb-edu-gpt2  # make data
   block_shards: 4
-  cache_dir: /tmp/phoenix-shard-cache
-  cache_limit_mb: 8192
+  # Source is local NVMe: read it directly. A cache here would add W copies and disk
+  # writes that skew the checkpoint benchmarks. Set cache_dir only for a remote source.
+  cache_dir: null

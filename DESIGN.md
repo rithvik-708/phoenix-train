@@ -24,7 +24,9 @@ data/<name>/
   shard, is derived at load time, so one dataset serves `tiny` (128) and the GPU configs (2048).
 - Real corpus: FineWeb-Edu `sample-10BT`, streamed in its fixed file order, GPT-2 BPE via
   tiktoken (vocab 50257, EOS 50256: fits uint16, so a 128 MB shard holds 64M tokens). Prep is
-  deterministic: two independent 2M-token runs produced the same `dataset_id`.
+  deterministic: independent 2M-token runs produced the same `dataset_id`. The manifest pins
+  the HF dataset commit (`revision`) plus the tiktoken and datasets versions, since stream order
+  is only reproducible for a fixed revision.
 
 ### 1.2 Global order (`phoenix/data/order.py`)
 
@@ -72,11 +74,23 @@ For a slow or remote source (a network mount today, S3/MinIO in the stretch goal
   batch's shards). Reserved plus resident bytes never exceed the limit. Tested over 3 epochs with
   evictions on every block, checking both the accounting and the bytes actually on disk.
 - **Atomic, verified fills**: copy to `.part` while hashing, compare sha256 against the manifest,
-  then rename. A file in the cache is therefore always complete and verified. On restart, files of
-  the right size are adopted, and `.part` files and strangers are deleted.
+  then rename. Every file the cache writes is complete and verified.
+- **Namespaced by content**: `cache_dir/<dataset_id>/rank{r}`. Two datasets can share shard
+  names *and* sizes (any two synthetic seeds, or a re-prepped corpus), and `batch_hash` covers
+  sample ids, not tokens. Without the namespace, a reused cache dir would silently serve the old
+  dataset's tokens. Tested: the test fails with the namespace removed and passes with it.
+- **Restart**: files of the right name and size inside the dataset's own namespace are adopted
+  without re-hashing (they only got there through a verified rename). `.part` files and strangers
+  are deleted. If something outside phoenix may have modified the cache, wipe it or run
+  `verify_dataset` on the source.
 - **Prefetch**: one background thread fetches the current block and then the next
-  `prefetch_blocks` blocks, in stream order. A `get()` for a shard still in flight waits on that
-  fetch (counted as a *wait*, not a *miss*).
+  `prefetch_blocks` blocks, in stream order. The window is a priority list: fetching a later
+  shard may evict only shards outside the window and outside the current batch, never an
+  earlier shard of the window.
+- **Stats are per shard load**, not per read: each time a shard enters the cache, its first use
+  counts as a *hit* (prefetched or adopted in time), a *wait* (prefetch still in flight) or a
+  *miss* (fetched synchronously on the training path). Later reads during the same residency are
+  *reuses* and are excluded, since per-read counting pins the hit rate near 1.0 by construction.
 - **Floor**: `limit ≥ (1 + max(1, prefetch_blocks)) × block_shards × largest shard`. Below that,
   the loader refuses to start rather than thrash.
 - **One cache per rank** (`cache_dir/rank{r}`, the node limit split W ways). Ranks never evict
@@ -86,11 +100,23 @@ For a slow or remote source (a network mount today, S3/MinIO in the stretch goal
 ### 1.5 Measured (laptop, CPU; not a published claim)
 
 `bench/e6_loader.py`, `tiny` dataset (8 shards, 4M tokens), seq_len 128, B = 24:
-- Loader alone: ~161k samples/s (20.6M tokens/s), against ~13 samples/s consumed by `tiny`
+- Loader alone: ~161–167k samples/s (~21M tokens/s), against ~13 samples/s consumed by `tiny`
   training on 2 CPU ranks. The loader is not the bottleneck by four orders of magnitude.
-- Resume seek + first batch: 0.41–0.57 ms whether the resume lands at 0%, 50% or 99.9% of
+- Resume seek + first batch: 0.40–0.57 ms whether the resume lands at 0%, 50% or 99.9% of
   epoch 0 or in the middle of epoch 5.
-- Cache, 64-shard synthetic set, 3 epochs, local-disk "remote": synchronous misses on the
-  training path were 38 at the floor (8 shards), 5 at 1.5× the floor, and 4 (the cold first
-  block) at 2× and above. Peak bytes stayed within the limit at every size. With a local source,
-  prefetch always finished in time (0 waits); a slow remote source will show waits.
+- Cache, 64-shard synthetic set, 3 epochs, local-disk "remote" (hit rate per shard load):
+
+  | cache limit | shards held | hit rate | sync misses | evictions |
+  |---|---|---|---|---|
+  | 1.0× floor | 8 | 0.98 | 4 | 193 |
+  | 1.5× floor | 12 | 0.98 | 4 | 188 |
+  | 2.0× floor | 16 | 0.98 | 4 | 181 |
+  | 4.0× floor | 32 | 0.98 | 4 | 147 |
+  | 8.0× floor | 64 (all) | 0.95 | 4 | 14 |
+
+  The 4 misses in every row are the cold first block. The floor is enough: before the prefetch
+  priority fix (POSTMORTEM, 2026-12-25) the 1.0× row had 38 misses and a 0.80 hit rate. At 8×
+  the rate dips only because
+  little is evicted, so there are fewer loads to divide those 4 cold misses by. Peak bytes stayed
+  within the limit in every row. With a local source, prefetch always finished in time
+  (0 waits); a slow remote source will show waits.

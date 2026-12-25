@@ -56,19 +56,26 @@ def prep_fineweb_edu(
     tokens: int,
     shard_tokens: int | None = None,
     config: str = "sample-10BT",
+    revision: str | None = None,
     batch_docs: int = 1024,
     threads: int = 8,
 ) -> DatasetManifest:
     try:
+        import datasets
         import tiktoken
         from datasets import load_dataset
+        from huggingface_hub import HfApi
     except ImportError as e:  # pragma: no cover - optional dependency
         raise SystemExit("fineweb-edu prep needs: uv sync --group prep") from e
+
+    repo = "HuggingFaceFW/fineweb-edu"
+    # Stream order is only reproducible for a fixed revision: resolve and pin the commit.
+    revision = revision or HfApi().dataset_info(repo).sha
 
     enc = tiktoken.get_encoding("gpt2")
     vocab, eos = enc.n_vocab, enc.eot_token
     shard_tokens = shard_tokens or DEFAULT_SHARD_BYTES // token_dtype(vocab).itemsize
-    ds = load_dataset("HuggingFaceFW/fineweb-edu", name=config, split="train", streaming=True)
+    ds = load_dataset(repo, name=config, split="train", streaming=True, revision=revision)
     w = ShardWriter(
         out,
         vocab_size=vocab,
@@ -77,11 +84,13 @@ def prep_fineweb_edu(
         shard_tokens=shard_tokens,
         source={
             "kind": "hf-stream",
-            "dataset": "HuggingFaceFW/fineweb-edu",
+            "dataset": repo,
+            "revision": revision,
             "config": config,
             "split": "train",
             "order": "stream order, first documents until the token budget",
             "tokens_requested": tokens,
+            "versions": {"tiktoken": tiktoken.__version__, "datasets": datasets.__version__},
         },
     )
     produced, docs, first_id = 0, 0, None
@@ -126,6 +135,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--shard-tokens", default=None, help="tokens per shard (default: 128 MB)")
     ap.add_argument("--vocab", type=int, default=8192, help="synthetic only")
     ap.add_argument("--seed", type=int, default=0, help="synthetic only")
+    ap.add_argument("--revision", default=None, help="fineweb-edu: HF commit (default: latest)")
     args = ap.parse_args(argv)
     tokens = parse_count(args.tokens)
     shard_tokens = parse_count(args.shard_tokens) if args.shard_tokens else None
@@ -133,15 +143,15 @@ def main(argv: list[str] | None = None) -> None:
     if args.source == "synthetic":
         m = prep_synthetic(args.out, tokens, args.vocab, args.seed, shard_tokens)
     else:
-        m = prep_fineweb_edu(args.out, tokens, shard_tokens)
+        m = prep_fineweb_edu(args.out, tokens, shard_tokens, revision=args.revision)
     print(
         f"[prep] {args.out}: {len(m.shards)} shards, {m.total_tokens:,} tokens, "
         f"dataset_id={m.dataset_id}, {time.perf_counter() - t0:.1f}s"
     )
     if args.source == "fineweb-edu":
-        # HF `datasets` streaming leaves fsspec/pyarrow threads behind that abort the interpreter
-        # at exit ("PyGILState_Release: thread state must be current"), after our work is done.
-        # The manifest is already fsynced and renamed, so skip interpreter teardown.
+        # HF `datasets` streaming on its own aborts at interpreter exit (PyGILState_Release
+        # fatal error) or, with torch imported, hangs; bisected in POSTMORTEM.md. Our work is
+        # done and durable (manifest fsynced and renamed last), so skip interpreter teardown.
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)

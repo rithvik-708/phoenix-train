@@ -1,11 +1,11 @@
-# GPU only (week 7). Not run on the laptop.
+# GPU only (week 7). Not run on the laptop. ~126M params (untied 50257-token embeddings).
 name: 125m
 model:
   vocab_size: 50257   # GPT-2 BPE (tiktoken); uneven over 3 and 4 ranks
-  d_model: 768
+  d_model: 640
   n_layers: 12
-  n_heads: 12
-  n_kv_heads: 4
+  n_heads: 10
+  n_kv_heads: 5
   ffn_hidden: 2048
   max_seq_len: 2048
 train:
@@ -20,5 +20,6 @@ train:
 data:
   path: data/fineweb-edu-gpt2  # make data
   block_shards: 4
-  cache_dir: /tmp/phoenix-shard-cache
-  cache_limit_mb: 8192
+  # Source is local NVMe: read it directly. A cache here would add W copies and disk
+  # writes that skew the checkpoint benchmarks. Set cache_dir only for a remote source.
+  cache_dir: null

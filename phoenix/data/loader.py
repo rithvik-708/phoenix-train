@@ -82,7 +82,9 @@ class TokenLoader:
             self.cache = ShardCache(
                 self.manifest,
                 self.path,
-                Path(cache_dir) / f"rank{rank}",
+                # Namespaced by content: a cache dir reused for another dataset (same shard
+                # names and sizes, different tokens) must never serve the old files.
+                Path(cache_dir) / self.manifest.dataset_id / f"rank{rank}",
                 limit,
                 verify=verify,
                 prefetch=prefetch_blocks > 0,

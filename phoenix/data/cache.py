@@ -2,10 +2,12 @@
 
 The source is a directory that may be slow or remote (a network mount today, S3/MinIO later).
 Shards are copied into `cache_dir` as tmp -> sha256 check -> rename, so a file in the cache is
-always complete and verified. Total bytes in the cache never exceed `limit_bytes`: space is
+always complete and verified. The loader namespaces the cache by dataset_id
+(cache_dir/<dataset_id>/rank{r}), so files left by another dataset with the same shard names and
+sizes are never adopted. Total bytes in the cache never exceed `limit_bytes`: space is
 reserved *before* a copy starts, evicting least-recently-used shards that aren't protected.
 
-One cache per rank (cache_dir/rank{r}, limit split W ways): ranks never evict each other's
+One cache per rank (limit split W ways): ranks never evict each other's
 files. A shared per-node cache would save disk but needs cross-process eviction; not worth it
 before the S3 tier exists (see DESIGN.md).
 """
@@ -38,9 +40,14 @@ class CorruptShardError(RuntimeError):
 
 @dataclass
 class CacheStats:
-    hits: int = 0  # resident when asked for
-    waits: int = 0  # prefetch in flight when asked for (partially hidden)
-    misses: int = 0  # fetched synchronously on the training path
+    """Counted once per shard *load* (each time a shard enters the cache and is first used),
+    classified by how the training path found it. Repeat reads of a resident shard within its
+    residency are `reuses` and don't count toward the hit rate."""
+
+    hits: int = 0  # resident (prefetched or adopted) before the first use
+    waits: int = 0  # prefetch still in flight at first use (latency partially hidden)
+    misses: int = 0  # not prefetched: fetched synchronously on the training path
+    reuses: int = 0
     fetched_bytes: int = 0
     evictions: int = 0
     peak_bytes: int = 0
@@ -73,6 +80,7 @@ class ShardCache:
         self._inflight: dict[int, Future[None]] = {}
         self._reserved = 0
         self._protected: set[int] = set()
+        self._used_since_load: set[int] = set()  # resident shards already counted in stats
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shard-prefetch")
         self._prefetch = prefetch
         self._adopt_existing()
@@ -112,6 +120,7 @@ class ShardCache:
         for i in self._resident:
             if i not in protect:
                 del self._resident[i]
+                self._used_since_load.discard(i)
                 (self.dir / self.m.shards[i].name).unlink(missing_ok=True)
                 self.stats.evictions += 1
                 return True
@@ -173,7 +182,11 @@ class ShardCache:
                 if i in self._resident:
                     self._resident.move_to_end(i)
                     if not counted:
-                        self.stats.hits += 1
+                        if i in self._used_since_load:
+                            self.stats.reuses += 1
+                        else:
+                            self.stats.hits += 1
+                    self._used_since_load.add(i)
                     # Opening under the lock: eviction can't unlink between check and open.
                     # Once mapped, the data stays valid even if the file is later evicted.
                     return open_shard(self.dir / self.m.shards[i].name, self.m.dtype)
@@ -182,27 +195,33 @@ class ShardCache:
                     if not counted:
                         self.stats.misses += 1
                     self._reserve(self.m.shards[i].nbytes, self._protected | {i})
-            if fut is not None:
-                if not counted:
-                    with self._lock:
-                        self.stats.waits += 1
-                counted = True
-                fut.result()
-                continue
+                elif not counted:
+                    self.stats.waits += 1
             counted = True
-            self._fetch(i)
+            if fut is not None:
+                fut.result()
+            else:
+                self._fetch(i)
 
     def prefetch(self, shards: Iterable[int]) -> None:
-        """Queue background fetches in order; stops at the first shard that won't fit."""
+        """Queue background fetches in priority order; stops at the first shard that won't fit.
+
+        `shards` is ordered by when they'll be needed. Fetching a later shard must never evict
+        an earlier one: everything already seen in this window is protected along with the
+        current block. (Without this, crossing into block b and prefetching block b+1 could
+        evict a shard of block b itself, turning it into a synchronous miss. POSTMORTEM.)
+        """
         if not self._prefetch:
             return
+        window: set[int] = set()
         for s in shards:
             i = int(s)
+            window.add(i)
             with self._lock:
                 if i in self._resident or i in self._inflight:
                     continue
                 try:
-                    self._reserve(self.m.shards[i].nbytes, self._protected | {i})
+                    self._reserve(self.m.shards[i].nbytes, self._protected | window)
                 except CacheFullError:
                     return
                 fut = self._pool.submit(self._fetch, i)
