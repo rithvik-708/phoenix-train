@@ -2,6 +2,66 @@
 
 Real problems hit during development, newest first.
 
+## 2026-12-25: prefetch evicted the block it was about to need (hidden by a flattering metric)
+
+**Symptom.** None at first: the cache's hit rate was ~0.998 everywhere. That hit rate counted every
+`get()`, so the dozens of reads of a resident shard within a block swamped everything else, and
+the convergence test's `hit_rate > 0.5` assertion couldn't fail. After switching to per-shard-load
+accounting (hit = prefetched before first use, miss = fetched synchronously on the training path),
+the same test failed: hit rate 0.33 on rank 0. E6 at the minimum cache size: 38 sync misses over
+3 epochs, hit rate 0.80.
+
+**Investigation.** Traced cache residency per step (2 shards per block, limit = 4 shards):
+- step 24: resident [11, 4, 3, 12]; the current block is 0 = {3, 12}; next is block 1 = {11, 4}.
+- step 25: the batch straddles blocks 0→1. After reading, prefetch's window is block 1 + block 2
+  = [11, 4, 7, 0]. Protection is still the batch-time set {3, 11, 12}. To make room for shard 7
+  (block 2), the LRU picked shard 4, which is in block 1, the block about to be read.
+- step 26: shard 4 is a synchronous miss.
+
+**Cause.** `prefetch()` protected only the current batch's shards, not the earlier entries of its
+own priority-ordered window. So fetching a later block could evict an earlier one.
+
+**Fix.** Fetching a shard now protects every shard that precedes it in the window. Regression test:
+after the first batch, three epochs at the floor limit with dozens of block changes produce zero
+synchronous misses. It fails for 2 of 3 seeds without the fix. E6 at the floor: 38 → 4 misses
+(the cold first block), hit rate 0.80 → 0.98.
+
+**Lesson.** A metric that can't fail isn't telling you anything. The per-read hit rate wasn't
+wrong, just uninformative, and it hid a real scheduling bug.
+
+## 2026-12-25: FineWeb-Edu prep "failed" after it had succeeded
+
+**Symptom.** `make data-smoke` exited with code 134 (SIGABRT), and a second run with code 139,
+after printing its summary. The dataset directory, manifest included, was complete.
+
+**Cause (bisected, not fully root-caused).** `Fatal Python error: PyGILState_Release ...` during
+interpreter finalization. The faulthandler dump shows only the main thread, in native code with
+no Python frame, so the dump doesn't name the culprit. Bisection on the same machine:
+- streaming 3,000 rows with `datasets` and exiting: aborts (exit 134);
+- the same with `import torch` first: hangs at exit (killed by a 300 s timeout);
+- tiktoken `encode_ordinary_batch` with 8 threads and exiting: clean.
+
+So the HF `datasets` streaming stack misbehaves at teardown. Which of its native threads
+(pyarrow, fsspec, huggingface_hub) is responsible wasn't pinned down. Our own code had already
+finished: the manifest was fsynced and renamed.
+
+**Fix.** After a successful fineweb prep: flush stdout/stderr and `os._exit(0)`. This is safe
+only because the manifest-last protocol makes "manifest exists" equal to "dataset complete".
+A crash at *any* point leaves either no manifest or a complete dataset. Two independent 2M-token
+runs then produced the same `dataset_id`.
+
+## 2026-12-25: cache-limit test crashed while listing the cache directory
+
+**Symptom.** `test_cache_never_exceeds_limit` failed with `FileNotFoundError` on a
+`shard_00008.bin.part` file.
+
+**Cause.** The helper that sums on-disk bytes listed the directory and then `stat`ed each file.
+Meanwhile the prefetch thread renamed the `.part` file to its final name. The cache itself was
+correct; the measurement raced it.
+
+**Fix.** Skip files that vanish between listing and `stat`. The in-flight `.part` bytes are
+already counted in the reservation, so "on disk ≤ limit" still holds. Ran 3× clean.
+
 ## 2026-12-24: W=3 run "diverges" from W=1 in one embedding element
 
 **Symptom.** `test_same_optimization_at_any_world_size` failed on `tok_emb.weight` at W=3. Losses

@@ -79,10 +79,27 @@ class TrainConfig:
 
 
 @dataclass(frozen=True)
+class DataConfig:
+    path: str | None = None  # dataset dir with manifest.json (phoenix.data.prep)
+    block_shards: int = 4  # two-level shuffle: shards per block
+    # Cache: None = read the source dir directly (mmap). Otherwise per-rank LRU cache dirs.
+    cache_dir: str | None = None
+    cache_limit_mb: float | None = None  # per node; split evenly across ranks
+    prefetch_blocks: int = 1
+    verify_on_fetch: bool = True
+
+
+# Fields that change how data is fetched, never which data is read: not part of config_hash,
+# so a resumed run may move its cache or change prefetching.
+_HASH_EXCLUDE = {"data": {"cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"}}
+
+
+@dataclass(frozen=True)
 class Config:
     name: str = "tiny"
     model: ModelConfig = field(default_factory=ModelConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
+    data: DataConfig = field(default_factory=DataConfig)
 
     def __post_init__(self) -> None:
         if self.train.seq_len > self.model.max_seq_len:
@@ -93,7 +110,11 @@ class Config:
 
     def config_hash(self) -> str:
         """sha256 of the canonical JSON form. Stored in checkpoint manifests (week 3)."""
-        blob = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        d = self.to_dict()
+        for section, keys in _HASH_EXCLUDE.items():
+            for k in keys:
+                d[section].pop(k, None)
+        blob = json.dumps(d, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -114,6 +135,7 @@ def from_dict(raw: dict[str, Any], **train_overrides: Any) -> Config:
         name=raw.get("name", "unnamed"),
         model=_build(ModelConfig, raw.get("model")),
         train=_build(TrainConfig, train_raw),
+        data=_build(DataConfig, raw.get("data")),
     )
 
 

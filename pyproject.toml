@@ -19,6 +19,11 @@ dev = [
     "mypy>=1.11",
     "types-pyyaml",
 ]
+# Real-corpus prep only (make data). CI and tests never need it.
+prep = [
+    "datasets>=3.0",
+    "tiktoken>=0.8",
+]
 
 [tool.uv]
 # CPU wheels for laptop + CI. The GPU box installs a CUDA torch separately (week 7).

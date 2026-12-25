@@ -14,8 +14,8 @@ pytestmark = pytest.mark.distributed
 STEPS = 3
 
 
-def _train_worker(rank, world, out_dir):
-    cfg = small_config()
+def _train_worker(rank, world, out_dir, data_path):
+    cfg = small_config(data_path)
     info = init_distributed(timeout_s=120)
     tr = Trainer(cfg, info, metrics_path=f"{out_dir}/metrics.jsonl")
     losses = tr.fit(STEPS)
@@ -41,11 +41,11 @@ def _train_worker(rank, world, out_dir):
 
 
 @pytest.fixture(scope="module")
-def runs(tmp_path_factory):
+def runs(tmp_path_factory, small_dataset):
     out = {}
     for w in (1, 2, 3, 4):
         d = tmp_path_factory.mktemp(f"w{w}")
-        run_distributed(_train_worker, w, str(d))
+        run_distributed(_train_worker, w, str(d), str(small_dataset))
         out[w] = d
     return out
 
@@ -59,7 +59,7 @@ def test_same_optimization_at_any_world_size(runs):
         # Params: Adam's m/sqrt(v) turns reduction-order noise on a near-zero gradient into a
         # full-size (~lr) update, so a handful of elements may differ by up to one Adam step.
         # Assert: >= 99.99% of elements within fp32 noise, and no element beyond one step.
-        lr = small_config().train.lr
+        lr = small_config("unused").train.lr
         for name, p in ref["params"].items():
             diff = (got["params"][name] - p).abs()
             tight = diff <= 1e-5 + 1e-4 * p.abs()
