@@ -30,14 +30,17 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.tensor import DTensor, distribute_tensor
 
 from phoenix.ckpt.async_ckpt import AsyncCheckpointer
 from phoenix.ckpt.checkpointer import Checkpointer, LoadResult, SaveStats
+from phoenix.ckpt.dcp_ckpt import MODES as DCP_MODES
+from phoenix.ckpt.dcp_ckpt import DcpCheckpointer
 from phoenix.data.loader import TokenLoader
 from phoenix.data.shards import DatasetManifest
 from phoenix.ft import events
 from phoenix.ft.heartbeat import EXIT_HANG, Heartbeat, Watchdog, kill_local
-from phoenix.train.config import Config, load_config
+from phoenix.train.config import CKPT_MODES, SYNC_MODES, Config, load_config
 from phoenix.train.metrics import JsonlLogger, mfu, peak_flops_for
 from phoenix.train.model import Transformer, param_count
 
@@ -96,8 +99,14 @@ def init_distributed(timeout_s: float = 600.0) -> DistInfo:
     else:
         device = torch.device("cpu")
     if not dist.is_initialized():
+        # device_id (CUDA): NCCL communicators are created here, eagerly, not at the first
+        # collective, so the restart breakdown's "rendezvous" phase includes NCCL init.
         dist.init_process_group(
-            backend, rank=rank, world_size=world, timeout=timedelta(seconds=timeout_s)
+            backend,
+            rank=rank,
+            world_size=world,
+            timeout=timedelta(seconds=timeout_s),
+            device_id=device if use_cuda else None,
         )
     mesh = init_device_mesh(device.type, (world,))
     return DistInfo(rank, world, local_rank, device, mesh)
@@ -135,21 +144,43 @@ def mp_policy(precision: str) -> MixedPrecisionPolicy:
     return MixedPrecisionPolicy()
 
 
-def build_model(cfg: Config, info: DistInfo) -> Transformer:
-    """Seeded init on the full model, then FSDP2-shard per block and at the root.
+def build_model(cfg: Config, info: DistInfo, init: bool = True) -> Transformer:
+    """Build on the meta device, FSDP2-shard per block and at the root, then materialize only
+    this rank's shards and fill them from the seeded init.
 
-    Every rank builds the same full model from the same seed before sharding, so the sharded
-    parameters are identical to a single-process run. Fine at tiny..1b on CPU RAM; the 3b path
-    will move to meta-device init (week 7).
+    Each parameter's full initial value is generated on CPU one at a time (the same values, in
+    the same order, as Transformer.init_weights) and this rank keeps its slice, so the sharded
+    parameters are bitwise those of a single-process run, at any W. Peak host memory is one
+    full parameter (the 3b embedding: ~0.6 GB), not the whole model per rank.
     """
-    model = Transformer(cfg.model)
-    model.init_weights(cfg.train.seed)
-    model.to(info.device)
+    with torch.device("meta"):
+        model = Transformer(cfg.model)
     policy = mp_policy(cfg.train.precision)
     for block in model.layers:
         fully_shard(block, mesh=info.mesh, mp_policy=policy)
     fully_shard(model, mesh=info.mesh, mp_policy=policy)
+    model.to_empty(device=info.device)
+    model.reset_buffers(info.device)
+    if init:
+        init_model(model, cfg)
     return model
+
+
+def init_model(model: Transformer, cfg: Config) -> None:
+    """Fill the local shards from the seeded init. Skipped when resuming (the checkpoint
+    overwrites every value): at 3b it costs ~15 s per rank per restart."""
+    params = dict(model.named_parameters())
+    with torch.no_grad():
+        for name, value in model.init_values(cfg.train.seed):
+            p = params[name]
+            if isinstance(p, DTensor):
+                # src_data_rank=None: every rank holds the full value; slice locally, no comms
+                shard = distribute_tensor(
+                    value.to(p.device), p.device_mesh, p.placements, src_data_rank=None
+                )
+                p.to_local().copy_(shard.to_local())
+            else:
+                p.copy_(value)
 
 
 def cosine_lambda(cfg: Config) -> Any:
@@ -215,6 +246,43 @@ def build_loader(cfg: Config, info: DistInfo) -> TokenLoader:
     )
 
 
+def make_checkpointer(
+    cfg: Config,
+    info: DistInfo,
+    ckpt_dir: str | Path,
+    ckpt_fault: Any = None,
+    writer_fault: Any = None,
+) -> Checkpointer:
+    """The checkpointer cfg.ckpt.mode names. Collective: every rank calls it."""
+    c = cfg.ckpt
+    if c.mode == "async":
+        return AsyncCheckpointer(
+            ckpt_dir,
+            keep=c.keep,
+            rank=info.rank,
+            world_size=info.world_size,
+            balanced_dedup=c.dedup == "balanced",
+            backpressure=c.backpressure,
+            commit_timeout_s=c.commit_timeout_s,
+            writer_fault=writer_fault,
+            pin=c.pin,
+            side_stream=c.side_stream,
+            plan_cache=c.plan_cache,
+        )
+    if c.mode in DCP_MODES:
+        return DcpCheckpointer(
+            ckpt_dir, keep=c.keep, rank=info.rank, world_size=info.world_size, mode=c.mode
+        )
+    return Checkpointer(
+        ckpt_dir,
+        keep=c.keep,
+        rank=info.rank,
+        world_size=info.world_size,
+        fault=ckpt_fault,
+        balanced_dedup=c.dedup == "balanced",
+    )
+
+
 class Trainer:
     def __init__(
         self,
@@ -225,7 +293,10 @@ class Trainer:
         ckpt_fault: Any = None,
         writer_fault: Any = None,
         events_path: str | Path | None = None,
+        init_weights: bool = True,
     ):
+        """init_weights=False leaves parameters uninitialized for a resume to fill; call
+        init_weights() if the resume finds no checkpoint."""
         self.cfg = cfg
         self.info = info
         self.attempt = events.attempt_id()
@@ -235,7 +306,7 @@ class Trainer:
         self._watchdog: Watchdog | None = None
         set_determinism(cfg.train.deterministic)
         seed_everything(cfg.train.seed)
-        self.model = build_model(cfg, info)
+        self.model = build_model(cfg, info, init=init_weights)
         self.n_params = param_count(self.model)  # DTensor numel is the global count
         self.opt, self.sched = build_optimizer(cfg, self.model)
         self.data = build_loader(cfg, info)
@@ -249,27 +320,13 @@ class Trainer:
         self.fwd_model: Any = torch.compile(self.model) if cfg.train.compile else self.model
         self.ckpt: Checkpointer | None = None
         if ckpt_dir is not None:
-            c = cfg.ckpt
-            if c.mode == "async":
-                self.ckpt = AsyncCheckpointer(
-                    ckpt_dir,
-                    keep=c.keep,
-                    rank=info.rank,
-                    world_size=info.world_size,
-                    balanced_dedup=c.dedup == "balanced",
-                    backpressure=c.backpressure,
-                    commit_timeout_s=c.commit_timeout_s,
-                    writer_fault=writer_fault,
-                )
-            else:
-                self.ckpt = Checkpointer(
-                    ckpt_dir,
-                    keep=c.keep,
-                    rank=info.rank,
-                    world_size=info.world_size,
-                    fault=ckpt_fault,
-                    balanced_dedup=c.dedup == "balanced",
-                )
+            self.ckpt = make_checkpointer(cfg, info, ckpt_dir, ckpt_fault, writer_fault)
+
+    def init_weights(self) -> float:
+        """Seeded init of the local shards (see init_model). Returns the time it took, ms."""
+        t0 = time.perf_counter()
+        init_model(self.model, self.cfg)
+        return (time.perf_counter() - t0) * 1e3
 
     # ------------------------------------------------------------------ fault tolerance
     def event(self, name: str, **fields: Any) -> None:
@@ -339,9 +396,9 @@ class Trainer:
         committed = None
         if stats is not None and stats.failed:
             self.event("ckpt_failed", step=stats.step, mode="sync", reason=stats.failed)
-        elif stats is not None and self.cfg.ckpt.mode == "sync" and not stats.skipped:
+        elif stats is not None and self.cfg.ckpt.mode in SYNC_MODES and not stats.skipped:
             self.event("ckpt_committed", step=stats.step, blocking_ms=stats.blocking_ms)
-        if isinstance(self.ckpt, AsyncCheckpointer):
+        if isinstance(self.ckpt, (AsyncCheckpointer, DcpCheckpointer)):
             self.ckpt.poll()
             for r in self.ckpt.take_finished():
                 if r["status"] == "committed":
@@ -379,7 +436,7 @@ class Trainer:
     def wait_checkpoint(self) -> dict[str, Any] | None:
         """Async: block until this rank's in-flight save is finished (rank 0: committed or
         abandoned). Sync: nothing is ever in flight."""
-        if isinstance(self.ckpt, AsyncCheckpointer):
+        if isinstance(self.ckpt, (AsyncCheckpointer, DcpCheckpointer)):
             return self.ckpt.wait()
         return None
 
@@ -490,7 +547,7 @@ class Trainer:
         """Finish an in-flight checkpoint and stop its writer, then close the logs. Call before
         exit_process(): os._exit skips every other cleanup."""
         self.stop_watchdog()
-        if isinstance(self.ckpt, AsyncCheckpointer):
+        if isinstance(self.ckpt, (AsyncCheckpointer, DcpCheckpointer)):
             self.ckpt.close()
             self._ckpt_results(None)  # the final save, committed inside close()
         self.logger.close()
@@ -516,7 +573,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--timeout-s", type=float, default=600.0, help="process-group timeout")
     ap.add_argument("--ckpt-dir", default=None, help="default: <out>/ckpt")
     ap.add_argument("--ckpt-every", type=int, default=None, help="override ckpt.every")
-    ap.add_argument("--ckpt-mode", choices=("async", "sync"), default=None, help="ckpt.mode")
+    ap.add_argument("--ckpt-mode", choices=CKPT_MODES, default=None, help="ckpt.mode")
     ap.add_argument("--hang-timeout-s", type=float, default=None, help="ft.hang_timeout_s")
     ap.add_argument(
         "--resume",
@@ -541,8 +598,14 @@ def main(argv: list[str] | None = None) -> None:
     info = init_distributed(args.timeout_s)
     t_init = time.time()
     ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else out / "ckpt"
+    # Resuming: skip the seeded init (the checkpoint overwrites it), unless nothing loads.
     trainer = Trainer(
-        cfg, info, metrics_path=out / "metrics.jsonl", ckpt_dir=ckpt_dir, events_path=events_path
+        cfg,
+        info,
+        metrics_path=out / "metrics.jsonl",
+        ckpt_dir=ckpt_dir,
+        events_path=events_path,
+        init_weights=args.resume == "none",
     )
     t_build = time.time()
     res = None
@@ -558,6 +621,9 @@ def main(argv: list[str] | None = None) -> None:
                     + (f"; skipped {res.skipped}" if res.skipped else ""),
                     flush=True,
                 )
+    init_ms = 0.0
+    if res is None and args.resume != "none":
+        init_ms = trainer.init_weights()  # fresh start: nothing to resume from
     t_resume = time.time()
     # Restart-time breakdown (spec 3.4), rank 0's view. The first step's extra time over a
     # steady step (warmup / torch.compile) comes from metrics.jsonl: see phoenix.chaos.goodput.
@@ -574,9 +640,11 @@ def main(argv: list[str] | None = None) -> None:
         "ckpt_read": res.read_ms if res else 0.0,
         "reshard": res.reshard_ms if res else 0.0,
         "data_seek": seek_ms,
+        "init": init_ms,  # fresh start only; a resume skips the seeded init
         "other": ((t0 - t_main) + (t_resume - t_build)) * 1e3
         - ((res.read_ms + res.reshard_ms) if res else 0.0)
-        - seek_ms,
+        - seek_ms
+        - init_ms,
     }
     trainer.event(
         "startup",

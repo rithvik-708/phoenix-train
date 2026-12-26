@@ -89,6 +89,11 @@ class DataConfig:
     verify_on_fetch: bool = True
 
 
+# "async"/"sync": phoenix (weeks 5/3). "dcp*": PyTorch DCP baselines (phoenix.ckpt.dcp_ckpt).
+CKPT_MODES = ("async", "sync", "dcp", "dcp_async", "dcp_async_proc")
+SYNC_MODES = ("sync", "dcp")  # save() returns once the checkpoint is committed
+
+
 @dataclass(frozen=True)
 class CkptConfig:
     every: int = 0  # save every N steps; 0 = never
@@ -97,12 +102,16 @@ class CkptConfig:
     backpressure: str = "block"  # async, previous save still running: "block" or "skip"
     dedup: str = "balanced"  # who writes replicated tensors: "balanced" (worst-fit) or "rank0"
     commit_timeout_s: float = 600.0  # async: rank 0 gives up waiting for the other ranks
+    # Async ablation switches (E2); all on by default. pin and side_stream matter on GPU only.
+    pin: bool = True  # page-lock the staging buffer (cudaHostRegister)
+    side_stream: bool = True  # device-to-host copies on a side stream, not the current one
+    plan_cache: bool = True  # reuse the byte layout while tensor shapes stay the same
 
     def __post_init__(self) -> None:
         if self.every < 0 or self.keep < 1:
             raise ValueError(f"ckpt.every must be >= 0 and ckpt.keep >= 1, got {self}")
-        if self.mode not in ("async", "sync"):
-            raise ValueError(f"ckpt.mode must be 'async' or 'sync', got {self.mode!r}")
+        if self.mode not in CKPT_MODES:
+            raise ValueError(f"ckpt.mode must be one of {CKPT_MODES}, got {self.mode!r}")
         if self.backpressure not in ("block", "skip"):
             raise ValueError(
                 f"ckpt.backpressure must be 'block' or 'skip', got {self.backpressure!r}"
@@ -133,7 +142,17 @@ class FtConfig:
 # dataset_id (content hash) and refuses a different one.
 _HASH_EXCLUDE = {
     "data": {"path", "cache_dir", "cache_limit_mb", "prefetch_blocks", "verify_on_fetch"},
-    "ckpt": {"every", "keep", "mode", "backpressure", "dedup", "commit_timeout_s"},
+    "ckpt": {
+        "every",
+        "keep",
+        "mode",
+        "backpressure",
+        "dedup",
+        "commit_timeout_s",
+        "pin",
+        "side_stream",
+        "plan_cache",
+    },
     "ft": {"hang_timeout_s", "watchdog_interval_s"},
 }
 

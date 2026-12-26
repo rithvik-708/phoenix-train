@@ -79,6 +79,25 @@ def expected_hashes(config: str, steps: int) -> dict[int, str]:
     return {s: batch_hash(order.ids_in_stream((s - 1) * b, b)) for s in range(1, steps + 1)}
 
 
+def _verify_dcp(d: Path) -> list[str]:
+    """A DCP baseline checkpoint: its metadata parses and every file it names is there and
+    long enough. DCP stores no checksums, so this is weaker than phoenix's check."""
+    from torch.distributed.checkpoint import FileSystemReader
+
+    md = FileSystemReader(str(d)).read_metadata()
+    need: dict[str, int] = {}
+    for info in (md.storage_data or {}).values():
+        need[info.relative_path] = max(need.get(info.relative_path, 0), info.offset + info.length)
+    probs = []
+    for name, n in need.items():
+        p = d / name
+        if not p.exists():
+            probs.append(f"{name}: missing")
+        elif p.stat().st_size < n:
+            probs.append(f"{name}: {p.stat().st_size} bytes, metadata needs {n}")
+    return probs
+
+
 def verify_checkpoints(root: Path) -> dict[str, list[str]]:
     """Checksum every chunk of every committed checkpoint. step dir -> problems."""
     out: dict[str, list[str]] = {}
@@ -86,6 +105,10 @@ def verify_checkpoints(root: Path) -> dict[str, list[str]]:
         d = root / fmt.step_dir_name(step)
         probs = []
         try:
+            if json.loads((d / fmt.MANIFEST).read_text()).get("format") == "phoenix-dcp":
+                probs += _verify_dcp(d)
+                out[d.name] = probs
+                continue
             m = fmt.read_manifest(d)
             for key, t in m["tensors"].items():
                 for c in t["chunks"]:
@@ -264,7 +287,21 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="the first hang stops this rank (-1: random); rank 0 is the hard case",
     )
+    ap.add_argument(
+        "--stop-after-s",
+        type=float,
+        default=None,
+        help="E4: end the run at this wall time instead of at --steps (same window and fault "
+        "times for every checkpoint interval and method compared)",
+    )
     ap.add_argument("--max-failures", type=int, default=100)
+    ap.add_argument(
+        "--permanent-after",
+        type=int,
+        default=3,
+        help="supervisor: drop to W-1 after this many failures in a row without a new "
+        "checkpoint (benchmarks set it high so W changes only when a fault asks for it)",
+    )
     ap.add_argument("--out", default="runs/chaos")
     ap.add_argument("--report", default=None, help="write the JSON report here too")
     ap.add_argument(
@@ -306,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         out,
         min_nproc=args.min_nproc,
         max_failures=args.max_failures,
+        permanent_after=args.permanent_after,
         env={ENOSPC_FLAG_ENV: str(flag)},
     )
     inj = Injector(sup, flag, hang_rank=None if args.hang_rank_first < 0 else args.hang_rank_first)
@@ -325,6 +363,8 @@ def main(argv: list[str] | None = None) -> int:
     wall_start = time.time()
     th = threading.Thread(target=sup.run, name="supervisor", daemon=True)
     th.start()
+    wall_end: float | None = None
+    stopped_at_window = False  # --stop-after-s: the run lasted the whole window
     injected: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
     for f in sched:
@@ -365,9 +405,18 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
+    if args.stop_after_s is not None:
+        while time.time() < wall_start + args.stop_after_s and not sup.done.is_set():
+            time.sleep(0.1)
+        if not sup.done.is_set():
+            print(f"[chaos] t+{args.stop_after_s:.0f}s: stopping the run", flush=True)
+            wall_end = time.time()  # the window ends here, not after the kill
+            stopped_at_window = True
+            sup.stop()
     sup.done.wait()
     inj.close()
-    wall_end = time.time()
+    if args.stop_after_s is None or wall_end is None:
+        wall_end = time.time()
     th.join()
     for sig, h in old_handlers.items():
         signal.signal(sig, h)
@@ -397,7 +446,11 @@ def main(argv: list[str] | None = None) -> int:
             if ms is not None:
                 phases.setdefault(k, []).append(ms)
     checks = {
-        "finished": sup.returncode == 0 and sorted(final) == list(range(1, args.steps + 1)),
+        # --stop-after-s: still running when the window ended (a run that gave up or
+        # finished early covers a shorter wall and is not comparable)
+        "finished": stopped_at_window
+        if args.stop_after_s is not None
+        else (sup.returncode == 0 and sorted(final) == list(range(1, args.steps + 1))),
         "every_fault_kind_recovered": all(any(x is True for x in v) for v in kinds_ok.values()),
         "no_failed_recovery": not any(v["ok"] is False for v in verdicts),
         "batch_hash_match": match == len(metrics),

@@ -9,3 +9,5 @@ runs/
 *.nsys-rep
 /ckpt/
 .claude/
+.gpu-env
+*.partial.json

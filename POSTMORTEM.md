@@ -2,6 +2,45 @@
 
 Real problems hit during development, newest first.
 
+## 2026-12-25: a second laptop OOM, during the week-7 re-checks
+
+**Symptom.** At 21:53 the kernel's OOM killer fired again and killed the Claude desktop app.
+The laptop had to be rebooted. The previous boot's kernel log shows a global OOM while my
+re-checks were running one after another: `resume-demo` had finished, `elastic-demo` at
+W=4 was next, then the supervisor tests. A docker container, browsers and the desktop app
+were holding the rest of the ~15 GB.
+
+**Cause.** Only the chaos harness raised its own `oom_score_adj` after the first OOM. Demos,
+tests and benches ran at the default score with no memory limit, so under pressure the
+kernel picked the largest *other* process. And W=4 was still the elastic demo's default.
+
+**Fix.** Every heavy job on the laptop now runs in a memory-capped user cgroup
+(`systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0`) with
+`oom_score_adj` 1000, so an overflow kills only the job. `scripts/bench_dry.sh` puts itself
+in one (4 GB). `elastic-demo` is now 3 → 2 ranks, and ad-hoc runs stay at W ≤ 2.
+
+## 2026-12-25: the benchmark made DCP look 10x slower than it is (caught in the CPU rehearsal)
+
+**Symptom.** The first CPU dry run of E1 reported DCP async's time-to-durable as ~1.86 s for a
+120 MB checkpoint, and phoenix's as 47 ms. Timing `dcp.async_save(...).result()` alone on the
+same data gave ~56 ms. A 30x gap from a benchmark artifact is exactly the cherry-picked
+headline SPEC §5 warns against.
+
+**Causes (two).**
+1. The wrapper stamped a DCP save "durable" when the training loop next called `poll()`,
+   which happens between steps. On the laptop a `tiny` step takes ~1.7 s, so every DCP save
+   was rounded up to a whole step. Phoenix's writer stamps its own commit, so it wasn't.
+2. In the in-flight loop each rank stopped stepping when *its own* save finished. One rank
+   could run a training step that the others didn't, pairing its collectives with the wrong
+   ones. With gloo and same-shaped tensors this happened to complete instead of hanging, so
+   it went unnoticed.
+
+**Fix.** DCP's completion time comes from a done-callback on its future. The bench decides
+"any save still in flight?" with one all-reduce per step, so every rank runs the same steps.
+After the fix: DCP async ~190 ms, DCP process-based ~380 ms, phoenix ~47 ms (CPU, `tiny`,
+W=2; not a claim). A related fix: a memory-sampler process outlived a crashed bench run and
+corrupted the next run's sample file. The sampler now exits when its parent does.
+
 ## 2026-12-25: the chaos run and a parallel build pushed the laptop into OOM
 
 **Symptom.** In the second 30-minute run (W=4), all four ranks went silent at step 621 with no
