@@ -77,8 +77,9 @@ def _log(rank: int, msg: str) -> None:
 
 def _discard(d: Path) -> None:
     """Delete an in-flight dir rank 0 gave up on. Other ranks' writers may still be writing
-    into it; their open files stay valid and their record write then fails, which they report.
-    A writer that only starts afterwards recreates the dir; the next commit's retention pass
+    into it: one with its file open keeps writing and fails at the rename or record write, one
+    that has not opened it yet fails at the open. Either reports the save as abandoned by rank
+    0. A writer that only starts afterwards recreates the dir; the next commit's retention pass
     removes that."""
     shutil.rmtree(d, ignore_errors=True)
 
@@ -229,8 +230,12 @@ class Writer:
             try:
                 self.reply(self.save(msg))
             except Exception as e:  # report, mark the save failed, keep serving
-                _log(self.rank, f"save seq {msg.get('seq')} failed: {type(e).__name__}: {e}")
                 d = Path(msg["dir"])
+                err = f"{type(e).__name__}: {e}"
+                if not msg.get("coord") and not d.exists():
+                    # save() made the dir, so only rank 0 giving up can have removed it.
+                    err = f"abandoned by rank 0 (in-flight dir removed): {err}"
+                _log(self.rank, f"save seq {msg.get('seq')} failed: {err}")
                 # A real ENOSPC fails mid-write: give the partial rank file's space back now.
                 if self.plan is not None:
                     (d / (self.plan["file"] + ".tmp")).unlink(missing_ok=True)
@@ -243,14 +248,14 @@ class Writer:
                     # and removed it, and recreating it would only leave litter behind.
                     # Created first, then filled: on a full disk an empty marker still counts.
                     with contextlib.suppress(OSError):
-                        (d / failed_name(self.rank)).write_text(f"writer error: {e}\n")
+                        (d / failed_name(self.rank)).write_text(f"writer error: {err}\n")
                 self.reply(
                     {
                         "op": "done",
                         "seq": msg.get("seq"),
                         "step": msg.get("step"),
                         "status": "error",
-                        "error": f"{type(e).__name__}: {e}",
+                        "error": err,
                     }
                 )
 

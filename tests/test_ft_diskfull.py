@@ -88,7 +88,9 @@ def _full_disk(rank, world, root, mode, how):
     if mode == "async" and rank != 0 and how == "real":
         pass  # a non-zero rank's own write may fit if rank 0 hit the wall first
     elif mode == "async":
-        assert not ok and ("No space" in why or why == "abandoned"), why
+        # Rank 0 may give up and remove the in-flight dir under a writer that has not
+        # opened its file yet: that writer reports the save as abandoned.
+        assert not ok and ("No space" in why or "abandoned" in why), why
     else:
         assert not ok and "No space" in why, why  # every rank reports it
     torch.distributed.barrier()
